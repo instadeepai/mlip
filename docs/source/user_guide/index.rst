@@ -80,6 +80,7 @@ deep-dive tutorials :ref:`below <tutorials>` to help you with getting onboarded 
 * `MoE training and inference <https://github.com/instadeepai/mlip/blob/main/tutorials/moe_training_and_inference_tutorial.ipynb>`_
 * `Addition of new models <https://github.com/instadeepai/mlip/blob/main/tutorials/model_addition_tutorial.ipynb>`_
 * `Training on Hessian labels <https://github.com/instadeepai/mlip/blob/main/tutorials/hessian_model_training_tutorial.ipynb>`_
+* `Electrostatics and long-range interactions <https://github.com/instadeepai/mlip/blob/main/tutorials/electrostatics_tutorial.ipynb>`_
 * `Advanced simulation <https://github.com/instadeepai/mlip/blob/main/tutorials/advanced_simulation_tutorial.ipynb>`_
 * `Metadynamics simulation <https://github.com/instadeepai/mlip/blob/main/tutorials/metadynamics_tutorial.ipynb>`_
 * `FEP simulation <https://github.com/instadeepai/mlip/blob/main/tutorials/fep_tutorial.ipynb>`_

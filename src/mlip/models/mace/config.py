@@ -80,11 +80,6 @@ class MaceConfig(MLIPNetworkConfig):
         soft_normalization: Node features will be regularized so that their norm
                             stay below this parameter's value (soft saturation).
                             The default is None.
-        predict_partial_charges: Whether the model will be trained to predict charges.
-        use_coulomb_term: Whether to use the Coulomb term in the model for long
-                          range interactions. Default is False.
-        use_total_charge_embedding: Whether to use the total charge embedding. Default
-                                    is False.
         embed_activation: Activation function for the embedding block. Default is
                         "silu".
         deterministic_scatter_ops: Whether to use deterministic scatter operations in
@@ -95,6 +90,12 @@ class MaceConfig(MLIPNetworkConfig):
         use_gaunt_tp_message_passing: Whether to use Gaunt tensor products as a
             replacement for Clebsch-Gordan tensor products in the message passing block.
             Default is `False`.
+        predict_partial_charges: Whether the model predicts per-node partial charges
+            (forced True when `use_coulomb_term` is set).
+        use_coulomb_term: Whether to use the Coulomb term in the model for long
+                          range interactions. Default is False.
+        use_total_charge_embedding: Whether to use the total charge embedding. Default
+                                    is False.
     """
 
     num_layers: PositiveInt = 2
@@ -116,15 +117,22 @@ class MaceConfig(MLIPNetworkConfig):
     gate_nodes: bool = False
     residual_connection_first_layer: bool = False
     soft_normalization: float | None = None
-    predict_partial_charges: bool = False
-    use_coulomb_term: bool = False
-    use_total_charge_embedding: bool = False
     embed_activation: Activation = Activation.SILU
     deterministic_scatter_ops: bool = False
     symmetric_contraction_backend: Literal[
         "e3j", "e3nn", "e3nn_symmetric", "gaunt_tp"
     ] = "e3j"
     use_gaunt_tp_message_passing: bool = False
+    predict_partial_charges: bool = False
+    use_coulomb_term: bool = False
+    use_total_charge_embedding: bool = False
+
+    @model_validator(mode="after")
+    def _enforce_partial_charges_for_coulomb(self) -> Self:
+        """Coulomb mode requires per-node partial charges."""
+        if self.use_coulomb_term:
+            self.predict_partial_charges = True
+        return self
 
     @model_validator(mode="after")
     def _validate_readout_irreps(self) -> Self:
@@ -153,12 +161,6 @@ class MaceConfig(MLIPNetworkConfig):
 
         elif self.node_symmetry > self.l_max:
             raise ValueError("Message symmetry must be lower or equal to 'l_max'")
-        return self
-
-    @model_validator(mode="after")
-    def _enforce_partial_charges_for_coulomb_term(self) -> Self:
-        if self.use_coulomb_term:
-            self.predict_partial_charges = True
         return self
 
     @model_validator(mode="after")

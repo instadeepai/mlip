@@ -39,7 +39,7 @@ from mlip.simulation.temperature_scheduling import get_temperature_schedule
 from mlip.simulation.utils import (
     has_simulation_exploded,
     resolve_atoms_cell,
-    resolve_atoms_charge_for_model,
+    resolve_charge_and_spin_multiplicity,
 )
 
 logger = logging.getLogger("mlip")
@@ -85,8 +85,11 @@ class ASESimulationEngine(SimulationEngine):
         self.atoms = atoms
         self.atoms.center()
         self.atoms = resolve_atoms_cell(self.atoms, self._config.box)
-        self.atoms = resolve_atoms_charge_for_model(
-            self.atoms, force_field, self._config.set_none_charge_to_zero
+        self.atoms = resolve_charge_and_spin_multiplicity(
+            self.atoms,
+            force_field,
+            self._config.set_none_charge_to_zero,
+            self._config.set_none_spin_multiplicity_to_one,
         )
 
         positions = atoms.get_positions()

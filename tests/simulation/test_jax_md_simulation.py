@@ -733,7 +733,7 @@ def test_jax_md_engine_init_total_charge_embedding(
         update={"set_none_charge_to_zero": set_none_charge_to_zero}
     )
     if if_raises:
-        with pytest.raises(ValueError, match="total charge embedding"):
+        with pytest.raises(ValueError, match="globals.charge` is None"):
             JaxMDSimulationEngine(
                 atoms, total_charge_embedding_visnet_force_field, md_config
             )

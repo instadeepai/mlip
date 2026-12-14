@@ -188,3 +188,122 @@ class TestGraphDatasetHomogenize:
         ds = _make_dataset(make_customizable_graph, n_graphs=4, homogenize=False)
         batches = list(ds)
         assert len(batches) >= 1
+
+
+def test_external_charges_stored_unpadded_and_padded_per_batch(
+    make_customizable_graph,
+):
+    """Each stored graph keeps only its own external charges (an empty set if it
+    has none), so one outlier does not inflate the stored dataset; every batch is
+    padded to the dataset-wide count, so all batches share their shapes."""
+
+    def _with_external(charges):
+        return make_customizable_graph(3, 4).replace_globals(
+            external_charges=np.asarray([charges], dtype=float),
+            external_charge_positions=np.ones((1, len(charges), 3)),
+        )
+
+    graphs = [
+        _with_external([0.5, -0.5, 1.0]),
+        _with_external([0.25]),
+        make_customizable_graph(3, 4),
+    ]
+    ds = GraphDataset(
+        graphs=graphs, batch_size=1, max_n_node=10, max_n_edge=20, shuffle=False
+    )
+
+    assert [g.globals.external_charges.shape for g in ds.graphs] == [
+        (1, 3),
+        (1, 1),
+        (1, 0),
+    ]
+    batches = list(ds)
+    assert len(batches) == len(ds) == 3
+    for batch in batches:
+        assert batch.globals.external_charges.shape == (2, 3)
+        assert batch.globals.external_charge_positions.shape == (2, 3, 3)
+    np.testing.assert_allclose(
+        [b.globals.external_charges[0] for b in batches],
+        [[0.5, -0.5, 1.0], [0.25, 0.0, 0.0], [0.0, 0.0, 0.0]],
+    )
+
+
+@pytest.mark.parametrize("homogenize", [False, True])
+def test_mixed_external_charge_forces(make_customizable_graph, caplog, homogenize):
+    """When some graphs carry forces on their external charges, the others get NaN
+    forces and their own charge count, decided across the dataset rather than per
+    graph, so the graphs batch together; a single warning gives the count."""
+
+    def _with_external(num_charges, forces):
+        graph = make_customizable_graph(3, 4).replace_globals(
+            external_charges=np.full((1, num_charges), 0.5),
+            external_charge_positions=np.ones((1, num_charges, 3)),
+        )
+        if forces:
+            graph = graph.replace_globals(
+                external_charge_forces=np.zeros((1, num_charges, 3))
+            )
+        return graph
+
+    graphs = [
+        _with_external(3, forces=True),
+        _with_external(2, forces=False),
+        make_customizable_graph(3, 4),
+    ]
+    with caplog.at_level("WARNING", logger="mlip"):
+        ds = GraphDataset(
+            graphs=graphs,
+            batch_size=1,
+            max_n_node=10,
+            max_n_edge=20,
+            shuffle=False,
+            homogenize=homogenize,
+        )
+        batches = list(ds)
+
+    assert caplog.text.count("carry no external_charge_forces") == 1
+    assert "2 of 3 graphs carry no external_charge_forces" in caplog.text
+    assert len(batches) == 3
+    for batch in batches:
+        assert batch.globals.external_charge_forces.shape == (2, 3, 3)
+    np.testing.assert_array_equal(
+        [b.globals.features["num_charges"][0] for b in batches], [3, 2, 0]
+    )
+    np.testing.assert_array_equal(batches[0].globals.external_charge_forces[0], 0.0)
+    forces = batches[1].globals.external_charge_forces[0]
+    assert np.isnan(forces[:2]).all()
+    np.testing.assert_array_equal(forces[2], 0.0)
+
+
+def test_discarded_graphs_do_not_set_the_external_charge_count(
+    make_customizable_graph, caplog
+):
+    """A graph discarded for its size sets neither the external-charge count that
+    every batch is padded to nor the count of graphs missing forces."""
+
+    def _with_external(num_nodes, num_charges, forces):
+        graph = make_customizable_graph(num_nodes, 4).replace_globals(
+            external_charges=np.full((1, num_charges), 0.5),
+            external_charge_positions=np.ones((1, num_charges, 3)),
+        )
+        if forces:
+            graph = graph.replace_globals(
+                external_charge_forces=np.zeros((1, num_charges, 3))
+            )
+        return graph
+
+    graphs = [
+        _with_external(3, 2, forces=True),
+        _with_external(3, 1, forces=True),
+        _with_external(50, 100, forces=False),
+    ]
+    with caplog.at_level("WARNING", logger="mlip"):
+        ds = GraphDataset(
+            graphs=graphs, batch_size=1, max_n_node=10, max_n_edge=20, shuffle=False
+        )
+        batches = list(ds)
+
+    assert len(ds.graphs) == 2
+    assert "carry no external_charge_forces" not in caplog.text
+    for batch in batches:
+        assert batch.globals.external_charges.shape == (2, 2)

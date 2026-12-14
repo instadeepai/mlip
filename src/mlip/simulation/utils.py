@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import ase
 import jax
@@ -21,10 +22,18 @@ import jax_md
 import numpy as np
 from jax import Array
 
+from mlip.data.chemical_systems_readers.defaults import DEFAULT_PROPERTY_KEY_MAPPING
+from mlip.data.helpers.filtering_utils import warn_defaulted_global
 from mlip.models import ForceField
 
 EXPLODED_TEMPERATURE_THRESHOLD = 1e6
 logger = logging.getLogger("mlip")
+
+# The `atoms.info` keys `ChemicalSystem.from_ase_atoms` reads these globals from,
+# so the values resolved here are the ones the graph is built with.
+_CHARGE_KEY = DEFAULT_PROPERTY_KEY_MAPPING["charge"]
+_SPIN_MULTIPLICITY_KEY = DEFAULT_PROPERTY_KEY_MAPPING["spin_multiplicity"]
+_PARTIAL_CHARGES_KEY = DEFAULT_PROPERTY_KEY_MAPPING["partial_charges"]
 
 
 def has_simulation_exploded(temperatures: np.ndarray | float) -> bool:
@@ -71,62 +80,143 @@ def resolve_atoms_cell(atoms: ase.Atoms, box: float | list[float] | None) -> ase
     return atoms
 
 
-def resolve_atoms_charge_for_model(
+def warn_unused_external_charge_forces(atoms: ase.Atoms | list[ase.Atoms]) -> None:
+    """Warn that a simulation leaves `atoms.info["external_charge_forces"]` aside.
+
+    The forces on the external charges are a reference label: a simulation neither
+    uses nor updates them, so they go stale as soon as the external charges change.
+
+    Args:
+        atoms: The structure(s) a simulation starts from.
+    """
+    atoms_list = atoms if isinstance(atoms, list) else [atoms]
+    if any("external_charge_forces" in a.info for a in atoms_list):
+        warnings.warn(
+            '`atoms.info["external_charge_forces"]` is a reference label: the '
+            "simulation neither uses nor updates it, so it goes stale when the "
+            "external charges change.",
+            stacklevel=3,
+        )
+
+
+def resolve_charge_and_spin_multiplicity(
     atoms: ase.Atoms | list[ase.Atoms],
     force_field: ForceField,
     set_none_charge_to_zero: bool,
+    set_none_spin_multiplicity_to_one: bool,
 ) -> ase.Atoms | list[ase.Atoms]:
-    """Resolve the total charge on one or more `ase.Atoms` for a charge-embedding model.
+    """Resolve the per-graph globals onto one or more `ase.Atoms`.
+
+    Both globals are resolved whatever the model consumes: a structure keeps any
+    value it specifies, and a missing one defaults to charge 0 / multiplicity 1
+    with a warning. With a defaulting flag off, a missing value is left unset
+    instead, and a model that consumes it raises when it is evaluated. The given
+    `Atoms` are modified in place: resolved values are written into their
+    `atoms.info`.
 
     Args:
-        atoms: The atomic structure(s) whose charge may be resolved.
+        atoms: The atomic structure(s) whose globals are resolved.
         force_field: The force field used in the simulation.
-        set_none_charge_to_zero: Whether to treat missing charge as 0.
+        set_none_charge_to_zero: Whether to treat a missing total charge as 0.
+        set_none_spin_multiplicity_to_one: Whether to treat a missing spin
+            multiplicity as 1.
 
     Returns:
-        The atoms object(s), with `atoms.info['charge']` resolved when needed.
-
-    Raises:
-        ValueError: If the force field uses total charge embedding and no charge
-            can be resolved for any of the structures.
+        The atoms object(s), with the resolved `atoms.info` entries populated.
     """
-    if isinstance(atoms, list):
-        return [
-            _resolve_single_atoms_charge(a, force_field, set_none_charge_to_zero)
-            for a in atoms
-        ]
-    return _resolve_single_atoms_charge(atoms, force_field, set_none_charge_to_zero)
+    # An attached `InferenceContext` tags these globals onto every graph itself
+    # (see `apply_inference_context_to_graph`), so the structures need not carry
+    # one it supplies. Its field names match the global names.
+    inference_context = getattr(force_field, "inference_context", None)
+    resolve_charge = inference_context is None or inference_context.charge is None
+    resolve_spin = (
+        inference_context is None or inference_context.spin_multiplicity is None
+    )
 
-
-def _resolve_single_atoms_charge(
-    atoms: ase.Atoms,
-    force_field: ForceField,
-    set_none_charge_to_zero: bool,
-) -> ase.Atoms:
-    if not getattr(force_field.config, "use_total_charge_embedding", False):
+    if not resolve_charge and not resolve_spin:
         return atoms
 
-    charge = atoms.info.get("charge")
-    if charge is None:
-        if atoms.info.get("partial_charges") is not None:
-            charge = int(np.round(np.sum(atoms.info["partial_charges"])))
-        elif set_none_charge_to_zero:
-            logger.warning(
-                "Input system has no charge assigned, but the model uses total "
-                "charge embedding. Setting to 0 as `set_none_charge_to_zero=True`, "
-                "however this may affect simulation quality if not correct. "
-                "Consider setting the charge explicitly as `atoms.info['charge']`."
+    structures = atoms if isinstance(atoms, list) else [atoms]
+    if resolve_charge and set_none_charge_to_zero:
+        # A structure carrying partial charges has its total derived from them
+        # rather than defaulted, so it is not what this warns about.
+        defaulted = sum(
+            structure.info.get(_CHARGE_KEY) is None
+            and structure.info.get(_PARTIAL_CHARGES_KEY) is None
+            for structure in structures
+        )
+        if defaulted:
+            warn_defaulted_global(
+                defaulted,
+                "Input system has no total charge assigned, and "
+                "`set_none_charge_to_zero=True`, so it was set to 0",
             )
-            charge = 0
-        else:
-            raise ValueError(
-                "The model uses total charge embedding, but the input system has "
-                "no charge assigned. Either assign an explicit charge as "
-                "`atoms.info['charge']`, or set `set_none_charge_to_zero=True`."
+    if resolve_spin and set_none_spin_multiplicity_to_one:
+        defaulted = sum(
+            structure.info.get(_SPIN_MULTIPLICITY_KEY) is None
+            for structure in structures
+        )
+        if defaulted:
+            warn_defaulted_global(
+                defaulted,
+                "Input system has no spin multiplicity assigned, and "
+                "`set_none_spin_multiplicity_to_one=True`, so it was set to 1 "
+                "(a closed-shell singlet)",
             )
 
-    atoms.info["charge"] = charge
+    if isinstance(atoms, list):
+        return [
+            _resolve_charge_and_spin_multiplicity(
+                a,
+                resolve_charge,
+                resolve_spin,
+                set_none_charge_to_zero,
+                set_none_spin_multiplicity_to_one,
+            )
+            for a in atoms
+        ]
+    return _resolve_charge_and_spin_multiplicity(
+        atoms,
+        resolve_charge,
+        resolve_spin,
+        set_none_charge_to_zero,
+        set_none_spin_multiplicity_to_one,
+    )
+
+
+def _resolve_charge_and_spin_multiplicity(
+    atoms: ase.Atoms,
+    resolve_charge: bool,
+    resolve_spin: bool,
+    set_none_charge_to_zero: bool,
+    set_none_spin_multiplicity_to_one: bool,
+) -> ase.Atoms:
+    if resolve_charge and atoms.info.get(_CHARGE_KEY) is None:
+        charge = _resolve_charge(atoms, set_none_charge_to_zero)
+        if charge is not None:
+            atoms.info[_CHARGE_KEY] = charge
+
+    if (
+        resolve_spin
+        and set_none_spin_multiplicity_to_one
+        and atoms.info.get(_SPIN_MULTIPLICITY_KEY) is None
+    ):
+        atoms.info[_SPIN_MULTIPLICITY_KEY] = 1
+
     return atoms
+
+
+def _resolve_charge(atoms: ase.Atoms, set_none_charge_to_zero: bool) -> int | None:
+    """The total charge for a structure that does not specify one, if any.
+
+    Per-node partial charges, where present, sum to the total charge, so they are
+    preferred over the default.
+    """
+    partial_charges = atoms.info.get(_PARTIAL_CHARGES_KEY)
+    if partial_charges is not None:
+        return int(np.round(np.sum(partial_charges)))
+
+    return 0 if set_none_charge_to_zero else None
 
 
 def _apply_box_transform(box: Array, R: Array) -> Array:

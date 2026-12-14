@@ -183,3 +183,11 @@ class TestCheckCompatibilityOfDsInfo:
         )
         with pytest.raises(ValueError, match="inconsistent long range cutoff"):
             check_compatibility_of_ds_info(config, info)
+
+    def test_mismatching_multipole_origin_raises(self):
+        config = GraphDatasetBuilderConfig(
+            graph_cutoff_angstrom=5.0, multipole_origin="center_of_mass"
+        )
+        info = DatasetInfo(atomic_energies_map={1: -1.0}, graph_cutoff_angstrom=5.0)
+        with pytest.raises(ValueError, match="inconsistent multipole origins"):
+            check_compatibility_of_ds_info(config, info)

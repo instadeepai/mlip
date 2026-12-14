@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Literal
+
 import e3nn_jax as e3nn
 from pydantic import AfterValidator, Field
 from typing_extensions import Annotated
@@ -20,6 +22,10 @@ PositiveFloat = Annotated[float, Field(gt=0)]
 
 PositiveInt = Annotated[int, Field(gt=0)]
 NonNegativeInt = Annotated[int, Field(ge=0)]
+
+# Reference point about which multipole moments (e.g. the dipole) are evaluated:
+# the unweighted mean of the atomic positions, or the mass-weighted one.
+MultipoleOrigin = Literal["barycenter", "center_of_mass"]
 
 
 def _check_irreps(irreps: str) -> str:

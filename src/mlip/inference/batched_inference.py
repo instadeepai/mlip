@@ -134,6 +134,7 @@ def run_batched_inference(
     max_n_node: int | None = None,
     max_n_edge: int | None = None,
     set_none_charges_to_zero: bool = True,
+    set_none_spin_multiplicity_to_one: bool = True,
 ) -> list[Prediction]:
     """Runs a batched inference on given structures.
 
@@ -176,6 +177,9 @@ def run_batched_inference(
         set_none_charges_to_zero: Whether to set None total charges to zero during
                     preprocessing. Default is `True`. Ignored if structures are
                     passed as a `GraphDataset` or `PrefetchIterator`.
+        set_none_spin_multiplicity_to_one: Whether to set a None spin multiplicity
+                    to one during preprocessing. Default is `True`. Ignored if
+                    structures are passed as a `GraphDataset` or `PrefetchIterator`.
 
     Returns:
         A list of predictions for each structure. These dataclasses will hold
@@ -192,16 +196,6 @@ def run_batched_inference(
         if batch_size is None:
             raise ValueError("Batch size must be set when passing ase.Atoms")
 
-        if set_none_charges_to_zero and getattr(
-            force_field.config, "use_total_charge_embedding", False
-        ):
-            logger.warning(
-                "`set_none_charges_to_zero=True` and the model uses total charge "
-                "embedding. Structures without an explicit charge will be assigned "
-                "charge 0, which may affect prediction quality. Consider setting "
-                "charges explicitly for each structure as `atoms.info['charge']`."
-            )
-
         builder_config = GraphDatasetBuilderConfig(
             graph_cutoff_angstrom=force_field.cutoff_distance,
             long_range_cutoff_angstrom=force_field.long_range_cutoff_distance,
@@ -209,6 +203,7 @@ def run_batched_inference(
             max_n_edge=max_n_edge,
             batch_size=batch_size,
             set_none_charges_to_zero=set_none_charges_to_zero,
+            set_none_spin_multiplicity_to_one=set_none_spin_multiplicity_to_one,
             discard_graphs_without_edges=False,  # otherwise losing 1-to-1 mapping
         )
 

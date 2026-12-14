@@ -107,9 +107,14 @@ class ForceFieldPredictor(nn.Module, abc.ABC):
         if self.required_properties.partial_charges:
             partial_charges = graph.nodes.features["partial_charges"]
             graph = graph.replace_nodes(partial_charges=partial_charges)
-            graph = graph.replace_globals(dipole_moment=graph.compute_dipole_moment())
+            # Atomic dipoles are only present when a network predicts them (Polar).
+            dipole_moment = graph.compute_dipole_moment(
+                origin=self.mlip_network.dataset_info.multipole_origin,
+                atomic_dipoles=graph.nodes.features.get("atomic_dipoles"),
+            )
             graph = graph.replace_globals(
-                non_corrected_charge=graph.globals.features["non_corrected_charge"]
+                dipole_moment=dipole_moment,
+                non_corrected_charge=graph.globals.features["non_corrected_charge"],
             )
 
         return total_energy, graph

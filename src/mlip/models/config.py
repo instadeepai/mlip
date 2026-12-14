@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 from pydantic import BaseModel
+
+from mlip.typing.fields import Irreps
 
 
 class MLIPNetworkConfig(BaseModel):
@@ -24,6 +27,32 @@ class MLIPNetworkConfig(BaseModel):
     Attributes:
         add_atomic_energies: Whether to add atomic energies to the final energies.
                              Default is `True`.
+        latent_projection: Optional target space to project final latent features to.
+                           Different backbones may have different implementations,
+                           e.g. when processing scalars / vectors separately. If None
+                           (the default) does nothing.
     """
 
     add_atomic_energies: bool = True
+    latent_projection: Irreps | None = None
+
+    @property
+    def uses_external_charges(self) -> bool:
+        """Whether the network consumes `globals.external_charges`.
+
+        `False` for backbones; overridden by
+        :class:`~mlip.models.electrostatics.configs.PolarConfig` and aggregated over
+        the steps of a
+        :class:`~mlip.models.sequential_mlip_network.SequentialMLIPNetworkConfig`.
+        """
+        return False
+
+    def _accepts_update(self, name: str) -> bool:
+        """Whether updating `name` on this config would reach anything.
+
+        Overridden by
+        :class:`~mlip.models.sequential_mlip_network.SequentialMLIPNetworkConfig`,
+        which routes an update to the steps that hold the field rather than
+        declaring it itself.
+        """
+        return name in type(self).model_fields

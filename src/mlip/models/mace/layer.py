@@ -70,6 +70,7 @@ class MaceLayer(nn.Module):
         "e3j", "e3nn", "e3nn_symmetric", "gaunt_tp"
     ] = "e3j"
     use_gaunt_tp_message_passing: bool = False
+    use_polar_tail: bool = False
 
     def setup(self):
         source_irreps = e3nn.Irreps(self.source_irreps)
@@ -105,12 +106,19 @@ class MaceLayer(nn.Module):
                 radial_mlp_variance_scale=None,
             )
 
+        # Last layer collapses to scalars, EXCEPT under a polar tail where the full
+        # node irreps are kept so the electrostatic source can be built downstream.
+        last_layer_irreps = (
+            node_irreps
+            if (not self.last_layer or self.use_polar_tail)
+            else e3nn.Irreps("0e")
+        )
+
         # Expansion block:
         # exponentiates node features, keeping degrees < node_symmetry only.
         self.expansion_block = EquivariantProductBasisBlock(
             source_irreps=self.num_channels * interaction_irreps,
-            target_irreps=self.num_channels
-            * (e3nn.Irreps("0e") if self.last_layer else node_irreps),
+            target_irreps=self.num_channels * last_layer_irreps,
             correlation=self.correlation,
             num_species=self.num_species,
             num_channels=self.num_channels,
@@ -122,10 +130,9 @@ class MaceLayer(nn.Module):
         # LinearIndexwise applies specie-dependent linear matrices.
         # Equivalent to the FullyConnectedTensorProduct with one-hot species in v1.
         if self.use_residuals:
-            target_irreps = e3nn.Irreps("0e") if self.last_layer else node_irreps
             self.residual_block = LinearIndexwise(
                 self.num_channels * source_irreps,
-                self.num_channels * target_irreps,
+                self.num_channels * last_layer_irreps,
                 num_indices=self.num_species,
                 num_channels=None,
                 kernel_init="FAN_IN",

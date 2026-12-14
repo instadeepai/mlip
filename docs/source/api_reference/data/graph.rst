@@ -31,6 +31,14 @@ Graph
 
     .. automethod:: graph_mask
 
+    .. automethod:: edge_mask
+
+    .. automethod:: aggregate_per_graph
+
+    .. automethod:: has_nonzero_external_charges
+
+    .. automethod:: compute_dipole_moment
+
     .. automethod:: to_prediction
 
     .. automethod:: edge_vectors

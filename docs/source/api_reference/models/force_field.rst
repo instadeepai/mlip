@@ -15,6 +15,10 @@ Force Field
 
     .. automethod:: check_graph_compatible
 
+    .. automethod:: check_external_charges_compatible
+
+    .. automethod:: check_total_charge_compatible
+
     .. automethod:: replace_config
 
     .. automethod:: replace_required_properties
@@ -28,6 +32,8 @@ Force Field
     .. automethod:: prepare_experts_for_inference
 
     .. autoproperty:: cutoff_distance
+
+    .. autoproperty:: long_range_cutoff_distance
 
     .. autoproperty:: allowed_atomic_numbers
 

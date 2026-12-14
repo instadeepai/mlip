@@ -17,4 +17,7 @@ from mlip.models.force_field import ForceField
 from mlip.models.inference_context import InferenceContext
 from mlip.models.mace.network import Mace
 from mlip.models.nequip.network import Nequip
+from mlip.models.sequential_mlip_network import (
+    SequentialMLIPNetwork,
+)
 from mlip.models.visnet.network import Visnet

@@ -12,6 +12,7 @@ This module contains all code related to models.
 
     mlip_network
     config
+    sequential
     mace
     esen
     nequip
@@ -22,6 +23,7 @@ This module contains all code related to models.
     force_field
     inference_context
     blocks
+    electrostatics
     readout
     prediction
     properties

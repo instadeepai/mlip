@@ -17,3 +17,5 @@ Graph Dataset
     .. automethod:: __len__
 
     .. automethod:: subset
+
+    .. automethod:: has_nonzero_external_charges

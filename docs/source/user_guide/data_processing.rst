@@ -106,7 +106,7 @@ Built-in graph dataset readers: data formats
 
 As mentioned above, three built-in core readers are currently provided:
 :py:class:`ExtxyzReader <mlip.data.chemical_systems_readers.extxyz_reader.ExtxyzReader>`,
-:py:class:`Hdf5Reader <mlip.data.chemical_systems_readers.hdf5_reader.Hdf5Reader>`.
+:py:class:`Hdf5Reader <mlip.data.chemical_systems_readers.hdf5_reader.Hdf5Reader>`,
 and
 :py:class:`ASEAtomsReader <mlip.data.chemical_systems_readers.ase_atoms_reader.ASEAtomsReader>`.
 
@@ -123,6 +123,7 @@ with the following features per system with specific units:
 * (optional) the energy Hessian in eV / Angstrom\ :sup:`2`
 * (optional) the atomic partial charges
 * (depending on model architecture) the total system charge and spin multiplicity
+  (see :ref:`below <charge_and_spin_inputs>`)
 
 For a detailed description of the data format required by the
 :py:class:`ExtxyzReader <mlip.data.chemical_systems_readers.extxyz_reader.ExtxyzReader>`,
@@ -194,7 +195,9 @@ must be set to the following:
 .. code-block:: python
 
     splits = graph_dataset_builder.get_datasets(prefetch=True)
-    train_set, valid_set, test_set = splits
+    train_set, valid_set, test_set = (
+        splits["train"], splits["validation"], splits["test"]
+    )
 
 After this step, the resulting datasets are not of type
 :py:class:`GraphDataset <mlip.data.graph_dataset.GraphDataset>` anymore,
@@ -495,3 +498,116 @@ See the API reference for
 :py:class:`CombinedGraphDataset <mlip.data.helpers.combined_graph_dataset.CombinedGraphDataset>`
 for more information on multi-host handling and different interleaving methods
 between dataset types.
+
+.. _charge_and_spin_inputs:
+
+Total charge, spin multiplicity, and long-range edges
+-----------------------------------------------------
+
+Models with :ref:`charge conditioning or long-range electrostatics <long_range_electrostatics>`
+consume per-graph globals: the total charge (`graph.globals.charge`) and, for the
+spin-resolved :py:class:`Polar <mlip.models.electrostatics.polar.Polar>` tail, the spin
+multiplicity (`graph.globals.spin_multiplicity`). The readers take them from the input
+structures (e.g., `atoms.info["charge"]` and `atoms.info["spin_multiplicity"]`). Two
+flags of the
+:py:class:`GraphDatasetBuilderConfig <mlip.data.configs.GraphDatasetBuilderConfig>`
+decide what happens to structures that do not specify them:
+
+* `set_none_charges_to_zero` (default: `True`) treats such a structure as neutral.
+* `set_none_spin_multiplicity_to_one` (default: `True`) treats such a structure as a
+  closed-shell singlet.
+
+Each substitution is reported with one warning per call on the `mlip` logger. It can
+be silenced, along with the library's other warnings, via
+`logging.getLogger("mlip").setLevel(logging.ERROR)`. Set a flag to `False` if
+guessing a value would be worse than leaving it unset, for instance when training on
+a dataset that mixes charge or spin states.
+
+The same defaults apply to :ref:`batched inference <batched_inference>` and to
+the :ref:`simulation engines <simulations>`, see their respective user guides.
+
+For datasets with charged structures, the builder config offers some additional
+options: `ensure_no_unseen_total_charges` discards structures outside the training
+split whose total charge was not seen during training, such that the charge embedding is
+never queried with an unknown charge, `remove_systems_without_partial_charges` discards
+structures without reference partial charges, and `allowed_charges` or
+`excluded_charges` restrict the total charges to keep. These filters are applied after
+`set_none_charges_to_zero`, so a structure without a total charge counts as neutral,
+e.g., `excluded_charges=[0]` also drops it.
+
+Finally, both long-range energy terms operate on a second, wider neighbor list. It is
+only built if `long_range_cutoff_angstrom` is set on the builder config, with its
+padding controlled by `max_n_edge_long_range` (computed automatically if left as
+`None`). Note that the number of long-range edges grows with the cube of this cutoff.
+
+.. _external_charges_inputs:
+
+External point charges
+----------------------
+
+The :py:class:`Polar <mlip.models.electrostatics.polar.Polar>` tail can respond to
+fixed external point charges, for example the MM environment of a QM/MM structure.
+Each structure carries them as `ChemicalSystem.external_charges` (shape `[M]`, in e)
+and `ChemicalSystem.external_charge_positions` (shape `[M, 3]`, in Angstrom, in the
+same frame as the atoms). Only non-periodic structures may carry them.
+
+The HDF5, extxyz and ASE atoms readers look for `external_charges` and
+`external_charge_positions` (HDF5 datasets, or `atoms.info` keys). Data stored under
+other names is read through `property_name_mapping`:
+
+.. code-block:: python
+
+    from mlip.data.chemical_systems_readers.hdf5_reader import Hdf5Reader
+
+    reader = Hdf5Reader(
+        filepaths="mm_dataset.hdf5",
+        property_name_mapping={
+            "external_charges": "mm_charges",
+            "external_charge_positions": "mm_coords",
+        },
+    )
+
+Structures may carry different numbers of external charges: the dataset pads them to a
+common count with zero charges, which contribute nothing. The total charge of the
+model's own atoms still comes from the `charge` attribute (or `atoms.info["charge"]`),
+see :ref:`above <charge_and_spin_inputs>`; the external charges do not count towards
+it.
+
+A structure may also carry reference forces acting on its external charges, as
+`ChemicalSystem.external_charge_forces` (shape `[M, 3]`, in eV/Angstrom), read from the
+`external_charge_forces` key (or through `property_name_mapping`) and only together
+with the other reference properties. They reach the graph as
+`globals.external_charge_forces`, zero-padded alongside the external charges. No
+model, loss or metric uses them at present: they are carried as a convenience for
+training with external fields, for instance in a custom loss. Their shape must match
+the external charges, or reading the structure raises; when only some structures of a
+dataset carry them, the others get NaN forces, the sentinel for a missing label, and
+a warning says how many.
+
+.. note::
+
+    The forces in `external_charge_forces` act on the external charges, not on the
+    model's atoms, whose forces stay in `ChemicalSystem.forces`.
+
+The same rules apply to external charges in training, inference and simulation:
+
+* Missing and all-zero external charges both mean no external field, and any model
+  accepts them (a periodic `ChemicalSystem` still refuses the field, even when all its
+  charges are zero).
+* Nonzero external charges require a model that uses them, i.e., one with a
+  :py:class:`Polar <mlip.models.electrostatics.polar.Polar>` tail, whatever data it was
+  trained on.
+* They imply open boundaries, so batched inference
+  (:py:func:`run_batched_inference <mlip.inference.batched_inference.run_batched_inference>`)
+  refuses them when the force field returns stress. Drop stress from its required
+  properties with
+  :py:meth:`ForceField.replace_required_properties <mlip.models.force_field.ForceField.replace_required_properties>`.
+  Training, which only compares stress to labels, and the ASE and JAX-MD simulations,
+  which do not return stress, never refuse them on these grounds.
+
+These checks are made by
+:py:meth:`ForceField.check_external_charges_compatible <mlip.models.force_field.ForceField.check_external_charges_compatible>`.
+Every atom interacts with every external charge of its structure, without a cutoff; for
+large external environments, `external_charge_chunk_size` on the
+:py:class:`PolarConfig <mlip.models.electrostatics.configs.PolarConfig>` bounds the
+memory used by processing the charges in chunks.

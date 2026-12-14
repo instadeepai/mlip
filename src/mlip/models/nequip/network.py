@@ -25,10 +25,11 @@ from mlip.graph import Graph
 from mlip.models.blocks import (
     AtomicEnergiesBlock,
     ChargeIndexAssignmentBlock,
+    LatentProjectionBlock,
     MaskPaddedNodeOutputsBlock,
     SpeciesAssignmentBlock,
 )
-from mlip.models.charge_utils import correct_partial_charge_feature
+from mlip.models.electrostatics.charge_equilibration import ChargeEquilibrationBlock
 from mlip.models.mlip_network import MLIPNetwork
 from mlip.models.nequip.blocks import NequipEmbeddingBlock, NequipMultiHeadReadoutBlock
 from mlip.models.nequip.config import NequipConfig
@@ -148,6 +149,11 @@ class Nequip(MLIPNetwork):
             )
             source_node_irreps = irreps_scalars + irreps_nonscalars
 
+        # Capture the raw final-layer latent before anything downstream can
+        # overwrite `latent`. The latent projection (end of this method) needs
+        # these raw features.
+        raw_latent = graph.nodes.features["latent"]
+
         # Readout block
         graph = NequipMultiHeadReadoutBlock(
             source_node_irreps=source_node_irreps,
@@ -164,14 +170,7 @@ class Nequip(MLIPNetwork):
             graph = MaskPaddedNodeOutputsBlock(feature_names=("partial_charges",))(
                 graph
             )
-            # We store the total charge from the non-corrected partial charges for
-            # the total charge term of the loss during training.
-            graph = graph.update_global_features(
-                non_corrected_charge=graph.aggregate_per_graph(
-                    graph.nodes.features["partial_charges"]
-                )
-            )
-            graph = correct_partial_charge_feature(graph)
+            graph = ChargeEquilibrationBlock()(graph)
 
         # Apply atomic energies block
         graph = AtomicEnergiesBlock(
@@ -180,4 +179,20 @@ class Nequip(MLIPNetwork):
         )(graph)
 
         graph = MaskPaddedNodeOutputsBlock(feature_names=("energy",))(graph)
+
+        # Canonicalize latent features for downstream networks, from the raw
+        # final-layer latent captured above. Runs last so that overwriting
+        # `latent` cannot clobber what the readout consumed, and so the
+        # backbone's own outputs are identical with and without a downstream
+        # tail attached.
+        if self.config.latent_projection:
+            graph = graph.update_node_features(latent=raw_latent)
+            graph = LatentProjectionBlock(
+                source_irreps=source_node_irreps,
+                target_irreps=self.config.latent_projection,
+                layout="E3NN",
+                kernel_init="FAN_IN",
+                rescale_gradients=True,
+            )(graph)
+
         return graph

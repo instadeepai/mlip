@@ -29,6 +29,10 @@ Blocks
 
         .. automethod:: __call__
 
+    .. autoclass:: LatentProjectionBlock
+
+        .. automethod:: __call__
+
     .. autoclass:: MLP
 
         .. automethod:: __call__

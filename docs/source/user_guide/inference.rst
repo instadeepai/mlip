@@ -38,6 +38,29 @@ Note that internally, passing `list[ase.Atoms]` will also reuse the
 pathway, and that the `max_n_node`, `max_n_edge` and `batch_size` arguments
 are only used when `list[ase.Atoms]` are given.
 
+**Total charge and spin multiplicity:** Every input graph is expected to carry a total
+charge and a spin multiplicity, which charge-aware models and the
+:ref:`polar tail <long_range_electrostatics>` consume. When passing `list[ase.Atoms]`,
+they are read from `atoms.info["charge"]` and `atoms.info["spin_multiplicity"]`. For
+structures that do not specify them, the `set_none_charges_to_zero` and
+`set_none_spin_multiplicity_to_one` arguments (both `True` by default) set the charge
+to 0 and the spin multiplicity to 1 (a closed-shell singlet), and a single warning
+reporting the number of affected structures is emitted on the `mlip` logger.
+Alternatively, attach an
+:py:class:`InferenceContext <mlip.models.inference_context.InferenceContext>` with a
+fixed `charge` and `spin_multiplicity` to the force field, which then tags every graph
+it predicts on. These two arguments are ignored if a `GraphDataset` or
+`PrefetchIterator` is passed, in which case the equivalent options of the
+:ref:`dataset builder <charge_and_spin_inputs>` apply. The long-range cutoff is read
+from the model's dataset info, so long-range edges are built automatically for models
+that need them.
+
+**External point charges:** When passing `list[ase.Atoms]`, external point charges are
+read from `atoms.info["external_charges"]` (shape `[M]`, in e) and
+`atoms.info["external_charge_positions"]` (shape `[M, 3]`, in Angstrom). Structures in
+one call may carry different numbers of them, see
+:ref:`external point charges <external_charges_inputs>`.
+
 Example
 -------
 
@@ -52,7 +75,7 @@ Example
     force_field = load_model_from_zip(Visnet, "/path/to/visnet_model.zip")
 
     # 2. Prepare input data
-    structures = ase.io.read("/path/to/molecule.xyz")
+    structures = ase.io.read("/path/to/molecules.xyz", index=":")
 
     # 3. Run batched inference
     predictions = run_batched_inference(
@@ -82,6 +105,10 @@ For models that require graph-level inference metadata, pass it at loading time:
 See the :ref:`model user guide <models>` for details on the concept of the
 :py:class:`InferenceContext <mlip.models.inference_context.InferenceContext>` class.
 
+For a chained model, such as a backbone with a
+:ref:`polar tail <long_range_electrostatics>`, pass the ordered list of network classes
+to the loader, e.g., `load_model_from_zip([Mace, Polar], "/path/to/model.zip")`.
+
 If additional properties are required that are not among the defaults
 of the :py:class:`Properties <mlip.typing.properties.Properties>` class (e.g.,
 atomic partial charges or Hessians), make sure to request those properties when
@@ -93,6 +120,7 @@ loading the model:
 
     from mlip.models import Visnet
     from mlip.models.model_io import load_model_from_zip
+    from mlip.typing.properties import Properties
 
     force_field = load_model_from_zip(
         Visnet,

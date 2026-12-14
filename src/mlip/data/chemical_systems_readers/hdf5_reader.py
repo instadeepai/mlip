@@ -153,6 +153,23 @@ class Hdf5Reader(ChemicalSystemsReader):
         if self.property_name_mapping["hessian"] in structure:
             hessian = structure[self.property_name_mapping["hessian"]][:]
 
+        # Read independently: `ChemicalSystem` reports one given without the other.
+        external_charges = None
+        external_charge_positions = None
+        external_charge_forces = None
+        if self.property_name_mapping["external_charges"] in structure:
+            external_charges = structure[
+                self.property_name_mapping["external_charges"]
+            ][:]
+        if self.property_name_mapping["external_charge_positions"] in structure:
+            external_charge_positions = structure[
+                self.property_name_mapping["external_charge_positions"]
+            ][:]
+        if self.property_name_mapping["external_charge_forces"] in structure:
+            external_charge_forces = structure[
+                self.property_name_mapping["external_charge_forces"]
+            ][:]
+
         return ChemicalSystem(
             atomic_numbers=atomic_numbers,
             positions=positions,
@@ -167,4 +184,7 @@ class Hdf5Reader(ChemicalSystemsReader):
             charge=charge,
             spin_multiplicity=spin_multiplicity,
             dipole_moment=dipole_moment,
+            external_charges=external_charges,
+            external_charge_positions=external_charge_positions,
+            external_charge_forces=external_charge_forces,
         )

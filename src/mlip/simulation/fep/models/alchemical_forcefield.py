@@ -25,11 +25,11 @@ from typing_extensions import Self
 from mlip.data.helpers.dummy_init_graph import get_dummy_graph_for_model_init
 from mlip.graph import Graph, GraphEdges
 from mlip.models.config import MLIPNetworkConfig
+from mlip.models.electrostatics import Polar
 from mlip.models.force_field import ForceField
 from mlip.models.inference_context import InferenceContext
 from mlip.models.mlip_network import MLIPNetwork
 from mlip.models.predictors.energy_heads import (
-    coulomb_energy_computation_head,
     standard_energy_computation_head,
 )
 from mlip.models_v1.mlip_network_v1 import MLIPNetworkV1
@@ -74,6 +74,34 @@ def _get_dummy_alchemical_graph_for_model_init() -> AlchemicalGraph:
         alchemical_lambda=jnp.array([[1.0, 0.0]]),
         alchemical_atom_indices=jnp.array([0]),
     )
+
+
+def uses_long_range_electrostatics(
+    config: MLIPNetworkConfig,
+    mlip_network: MLIPNetwork | None = None,
+) -> bool:
+    """Whether a model adds an energy term computed over long-range edges.
+
+    Two shapes do, and they have to be detected differently. A Coulomb term shows
+    up in the model's flags. A polar tail does not: its Hartree energy
+    reaches the total through the `"electrostatic_energy"` graph global, leaving
+    the energy head as the standard one, so it is only visible from the chained
+    network's step types.
+
+    Args:
+        config: The model config, single or chained.
+        mlip_network: The network the config belongs to, when available. Without
+            it only the flag-based term can be detected.
+
+    Returns:
+        Whether the model contributes a long-range electrostatic energy.
+    """
+    if getattr(config, "use_coulomb_term", False):
+        return True
+    if mlip_network is None:
+        return False
+    step_types = getattr(mlip_network, "model_types", (type(mlip_network),))
+    return any(issubclass(step, Polar) for step in step_types)
 
 
 @dataclass(frozen=True)
@@ -193,15 +221,17 @@ class AlchemicalForceField(ForceField):
             The selected function for computing the energy from a graph object.
 
         Raises:
-            NotImplementedError: If `config.use_coulomb_term` is True, as we do not yet
-                support alchemical energy prediction with a Coulomb term.
+            NotImplementedError: If the model contributes a long-range
+                electrostatic energy, as we do not yet support alchemical energy
+                prediction with such terms.
         """
         energy_head = super().get_energy_head(config, required_properties)
 
-        if energy_head is coulomb_energy_computation_head:
+        if uses_long_range_electrostatics(config, mlip_network):
             raise NotImplementedError(
                 "Cannot create an `AlchemicalForceField` using a force field with "
-                "`use_coulomb_term=True`. Please use a different force field."
+                "long-range electrostatics (a Coulomb term or a polar tail). "
+                "Please use a different force field."
             )
 
         if not isinstance(mlip_network, AlchemicalMLIPNetwork):

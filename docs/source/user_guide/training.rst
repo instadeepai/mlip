@@ -93,17 +93,22 @@ is provided below.
 
 .. code-block:: python
 
+    import jax
+    import jax.numpy as jnp
+
     from mlip.models.loss import Loss, LossTerm
     from mlip.graph import Graph
 
     class CustomLossTerm(LossTerm):
-    """A simple custom MAE energy loss."""
+        """A simple custom MAE energy loss."""
 
-    property_name = "energy"
+        property_name = "energy"
 
-    def __call__(self, pred_graph: Graph, ref_graph: Graph) -> float:
-        """Outputs an MAE energy loss."""
-        return np.mean(np.abs(pred_graph.globals.energy - ref_graph.globals.energy))
+        def __call__(self, pred_graph: Graph, ref_graph: Graph) -> jax.Array:
+            """Outputs an MAE energy loss."""
+            return jnp.mean(
+                jnp.abs(pred_graph.globals.energy - ref_graph.globals.energy)
+            )
 
     # Instantiate a Loss with this custom loss term
     loss = Loss([CustomLossTerm()], [lambda epoch_number: 1.0])
@@ -167,7 +172,11 @@ has sensible defaults set for training MLIP models. However, we suggest also che
 out `our white paper <https://arxiv.org/abs/2505.22397>`_ for recommendations for
 sensible ways to adapt the defaults for specific models, for instance, ViSNet and
 NequIP seem to be more prone to NaNs with the default learning rate and benefit from
-using a smaller one, e.g., `1e-4`.
+using a smaller one, e.g., `1e-4`. Should a run diverge anyway, training stops as soon
+as an epoch's mean loss, gradient norm or parameter update norm becomes NaN or
+infinite, unless
+`terminate_on_nan` is set to `False` in the
+:py:class:`TrainingLoopConfig <mlip.training.training_loop_config.TrainingLoopConfig>`.
 
 The default MLIP optimizer can be set up like this:
 
@@ -253,7 +262,7 @@ IO handler:
 
 .. code-block:: python
 
-    mlip.training.training_io_handler import LogCategory
+    from mlip.training.training_io_handler import LogCategory
 
     def train_logging_fun(
         category: LogCategory, to_log: dict[str, Any], epoch_number: int

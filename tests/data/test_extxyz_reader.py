@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from ase import Atoms
+from ase.io import write
 
 from mlip.data.chemical_system import ChemicalSystem
 from mlip.data.chemical_systems_readers.defaults import DEFAULT_PROPERTY_KEY_MAPPING
@@ -124,3 +126,21 @@ def test_extxyz_reader_with_multiple_filepaths(num_to_load):
 
     for system in systems:
         assert isinstance(system, ChemicalSystem)
+
+
+def test_extxyz_reader_with_external_charges(tmp_path):
+    atoms = Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+    atoms.info["external_charges"] = np.array([0.4, -0.8])
+    atoms.info["external_charge_positions"] = np.array([
+        [0.0, 0.0, 6.0],
+        [4.0, 0.0, 0.0],
+    ])
+    filepath = tmp_path / "external.xyz"
+    write(filepath, atoms, format="extxyz")
+
+    systems = ExtxyzReader(filepaths=filepath).load()
+
+    np.testing.assert_allclose(systems[0].external_charges, [0.4, -0.8])
+    np.testing.assert_allclose(
+        systems[0].external_charge_positions, [[0.0, 0.0, 6.0], [4.0, 0.0, 0.0]]
+    )

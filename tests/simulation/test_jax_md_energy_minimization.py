@@ -25,7 +25,7 @@ from mlip.simulation.jax_md.jax_md_simulation_engine import JaxMDSimulationEngin
 def test_minimization_can_be_run_with_jax_md_backend(
     quadratic_force_field, setup_system, is_batched
 ):
-    atoms, _ = setup_system
+    atoms = deepcopy(setup_system[0])
 
     md_config = JaxMDSimulationEngine.Config(
         simulation_type=SimulationType.MINIMIZATION,

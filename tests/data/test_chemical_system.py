@@ -139,3 +139,115 @@ class TestFromAseAtoms:
         system = ChemicalSystem.from_ase_atoms(atoms)
         assert system.cell is not None
         assert system.cell.shape == (3, 3)
+
+
+def _water_atoms() -> Atoms:
+    return Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+
+
+def test_chemical_system_accepts_external_charges():
+    atoms = _water_atoms()
+    atoms.info["external_charges"] = np.array([1.0, -0.5])
+    # extxyz flattens info arrays, so a flat positions array must be accepted.
+    atoms.info["external_charge_positions"] = np.array([0.0, 0.0, 5.0, 3.0, 0.0, 0.0])
+    system = ChemicalSystem.from_ase_atoms(atoms)
+    np.testing.assert_allclose(system.external_charges, [1.0, -0.5])
+    assert system.external_charge_positions.shape == (2, 3)
+    np.testing.assert_allclose(system.external_charge_positions[1], [3.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize(
+    "info_key", ["external_charge_positions", "external_charge_forces"]
+)
+def test_flat_external_charge_array_not_divisible_by_three(info_key):
+    atoms = _water_atoms()
+    atoms.info["external_charges"] = np.array([1.0])
+    atoms.info["external_charge_positions"] = np.array([0.0, 0.0, 5.0])
+    atoms.info[info_key] = np.array([0.0, 0.0, 5.0, 1.0])
+    with pytest.raises(ValueError, match=f"{info_key} must hold 3 values"):
+        ChemicalSystem.from_ase_atoms(atoms)
+
+
+def test_chemical_system_reads_flat_external_charge_forces():
+    atoms = _water_atoms()
+    atoms.info["external_charges"] = np.array([1.0, -0.5])
+    atoms.info["external_charge_positions"] = np.array([0.0, 0.0, 5.0, 3.0, 0.0, 0.0])
+    # extxyz flattens info arrays, so a flat forces array must be accepted.
+    atoms.info["external_charge_forces"] = np.array([0.1, 0.0, 0.0, 0.0, 0.2, 0.0])
+    system = ChemicalSystem.from_ase_atoms(atoms)
+    assert system.external_charge_forces.shape == (2, 3)
+    np.testing.assert_allclose(system.external_charge_forces[1], [0.0, 0.2, 0.0])
+
+
+def test_external_charge_forces_are_a_property_field():
+    """At inference the forces in `atoms.info` can be stale, sized for an earlier
+    set of charges, so they are read only with the other labels."""
+    atoms = _water_atoms()
+    atoms.info["external_charges"] = np.array([1.0])
+    atoms.info["external_charge_positions"] = np.array([[0.0, 0.0, 5.0]])
+    atoms.info["external_charge_forces"] = np.zeros((2, 3))
+
+    system = ChemicalSystem.from_ase_atoms(atoms, get_property_fields=False)
+    assert system.external_charge_forces is None
+
+    with pytest.raises(ValidationError, match="External charge forces must have shape"):
+        ChemicalSystem.from_ase_atoms(atoms)
+
+
+def test_chemical_system_external_charges_require_positions():
+    atoms = _water_atoms()
+    with pytest.raises(ValueError, match="together"):
+        ChemicalSystem(
+            atomic_numbers=atoms.numbers,
+            positions=atoms.positions,
+            external_charges=np.array([1.0]),
+        )
+
+
+def test_chemical_system_external_charge_forces_require_charges():
+    atoms = _water_atoms()
+    with pytest.raises(ValueError, match="external_charge_forces requires"):
+        ChemicalSystem(
+            atomic_numbers=atoms.numbers,
+            positions=atoms.positions,
+            external_charge_forces=np.zeros((1, 3)),
+        )
+
+
+def test_chemical_system_external_charge_forces_shape_mismatch():
+    atoms = _water_atoms()
+    with pytest.raises(ValueError, match="External charge forces"):
+        ChemicalSystem(
+            atomic_numbers=atoms.numbers,
+            positions=atoms.positions,
+            external_charges=np.array([1.0, 2.0]),
+            external_charge_positions=np.zeros((2, 3)),
+            external_charge_forces=np.zeros((3, 3)),
+        )
+
+
+def test_chemical_system_external_charges_shape_mismatch():
+    atoms = _water_atoms()
+    with pytest.raises(ValueError, match="incompatible shapes"):
+        ChemicalSystem(
+            atomic_numbers=atoms.numbers,
+            positions=atoms.positions,
+            external_charges=np.array([1.0, 2.0]),
+            external_charge_positions=np.zeros((3, 3)),
+        )
+
+
+@pytest.mark.parametrize("charge", [1.0, 0.0])
+def test_chemical_system_external_charges_reject_pbc(charge):
+    """A periodic structure refuses the field even when all zero, the exception to
+    all-zero external charges meaning no field; the message says so."""
+    atoms = _water_atoms()
+    with pytest.raises(ValueError, match="(?s)non-periodic.*even all-zero.*Remove"):
+        ChemicalSystem(
+            atomic_numbers=atoms.numbers,
+            positions=atoms.positions,
+            cell=np.eye(3) * 10.0,
+            pbc=(True, True, True),
+            external_charges=np.array([charge]),
+            external_charge_positions=np.zeros((1, 3)),
+        )

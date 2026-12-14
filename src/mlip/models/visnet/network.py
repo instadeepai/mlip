@@ -20,10 +20,11 @@ from mlip.graph import Graph
 from mlip.models.blocks import (
     AtomicEnergiesBlock,
     ChargeIndexAssignmentBlock,
+    LatentProjectionBlock,
     MaskPaddedNodeOutputsBlock,
     SpeciesAssignmentBlock,
 )
-from mlip.models.charge_utils import correct_partial_charge_feature
+from mlip.models.electrostatics.charge_equilibration import ChargeEquilibrationBlock
 from mlip.models.mlip_network import MLIPNetwork
 from mlip.models.options import parse_activation
 from mlip.models.readout import select_head
@@ -145,6 +146,22 @@ class Visnet(MLIPNetwork):
             self.partial_charge_mask_block = MaskPaddedNodeOutputsBlock(
                 feature_names=("partial_charges",)
             )
+            self.charge_equilibration_block = ChargeEquilibrationBlock()
+
+        # Canonicalizes the final latent for downstream networks; `None` when
+        # `latent_projection` is unset, which disables the projection below.
+        self.latent_projection = (
+            LatentProjectionBlock(
+                source_irreps=("0e", "1o"),
+                source_feature_name=("latent_scalars", "latent_vectors"),
+                target_irreps=self.config.latent_projection,
+                layout="E3NN",
+                kernel_init="FAN_IN",
+                rescale_gradients=True,
+            )
+            if self.config.latent_projection is not None
+            else None
+        )
 
     def __call__(self, graph: Graph) -> Graph:
         """Runs the ViSNet model forward pass on an input Graph and returns an updated
@@ -170,6 +187,13 @@ class Visnet(MLIPNetwork):
         for visnet_layer in self.visnet_layers:
             graph = visnet_layer(graph)
 
+        # Capture the raw equivariant latents before the readout below layer-norms
+        # them in place. That norm inflates the near-zero l=1 block and would
+        # break the downstream electrostatics equivariance, so the latent
+        # projection (end of this method) needs these raw features.
+        raw_latent_scalars = graph.nodes.features["latent_scalars"]
+        raw_latent_vectors = graph.nodes.features["latent_vectors"]
+
         graph = self.readout_block(graph)
 
         graph = select_head(graph)
@@ -181,17 +205,22 @@ class Visnet(MLIPNetwork):
                 partial_charges=graph.nodes.features["outputs"][..., 1]
             )
             graph = self.partial_charge_mask_block(graph)
-            # We store the total charge from the non-corrected partial charges for
-            # the total charge term of the loss during training.
-            graph = graph.update_global_features(
-                non_corrected_charge=graph.aggregate_per_graph(
-                    graph.nodes.features["partial_charges"]
-                )
-            )
-            graph = correct_partial_charge_feature(graph)
+            graph = self.charge_equilibration_block(graph)
 
         graph = self.atomic_energies_block(graph)
 
         graph = self.energy_mask_block(graph)
+
+        # Canonicalize latent features for downstream networks, from the raw
+        # pre-readout features captured above. Runs last so that restoring those
+        # raw features cannot clobber the layer-normed ones the readout consumed,
+        # and so the backbone's own outputs are identical with and without a
+        # downstream tail attached.
+        if self.latent_projection is not None:
+            graph = graph.update_node_features(
+                latent_scalars=raw_latent_scalars,
+                latent_vectors=raw_latent_vectors,
+            )
+            graph = self.latent_projection(graph)
 
         return graph

@@ -37,6 +37,7 @@ from mlip.models.predictors.energy_heads import (
     coulomb_energy_computation_head,
     standard_energy_computation_head,
 )
+from mlip.models.sequential_mlip_network import SequentialMLIPNetwork
 from mlip.typing import ModelParameters, Prediction
 from mlip.typing.properties import Properties
 
@@ -72,7 +73,7 @@ class ForceField:
     @classmethod
     def from_mlip_network(
         cls,
-        mlip_network: MLIPNetwork,
+        mlip_network: MLIPNetwork | list[MLIPNetwork],
         required_properties: Properties | None = None,
         seed: int = 42,
         inference_context: InferenceContext | None = None,
@@ -84,7 +85,12 @@ class ForceField:
         a typical MLIP pipeline.
 
         Args:
-            mlip_network: The MLIP network to use in this force field.
+            mlip_network: The MLIP network to use in this force field, or a list of
+                          networks to evaluate in order (e.g. a backbone followed by
+                          a long-range tail). If networks are chained (i.e. list of
+                          networks), they must specify a `latent_projection` shape in
+                          :class:`~mlip.models.config.MLIPNetworkConfig` to ensure
+                          coherent output/input latent feature shapes between networks.
             required_properties: The properties that are required from this model, which
                                  means these will end up in the `Prediction` objects
                                  that are returned from the `__call__` method. Error
@@ -102,6 +108,13 @@ class ForceField:
         """
         if required_properties is None:
             required_properties = Properties()
+
+        if isinstance(mlip_network, list):
+            mlip_network = (
+                mlip_network[0]
+                if len(mlip_network) == 1
+                else SequentialMLIPNetwork.chain_networks(mlip_network)
+            )
 
         # Check that the selected mlip network is suited to the required properties.
         cls.validate_properties(required_properties, mlip_network.available_properties)
@@ -247,7 +260,7 @@ class ForceField:
         """Predict physical properties of an input graph from current parameters.
 
         See documentation of the
-        :meth:`~mlip.models.predictors.force_field.ForceField.predict` method for more
+        :meth:`~mlip.models.force_field.ForceField.predict` method for more
         information.
 
         Args:
@@ -284,7 +297,9 @@ class ForceField:
             predictor=predictor, params=params, inference_context=inference_context
         )
 
-    def check_graph_compatible(self, graph: Graph) -> None:
+    def check_graph_compatible(
+        self, graph: Graph, stress_is_returned: bool = True
+    ) -> None:
         """Check that the input graph is compatible with this force field.
 
         Should be used before prediction to avoid returning inaccurate or invalid
@@ -296,9 +311,14 @@ class ForceField:
 
         Args:
             graph: The input graph to validate against this force field.
+            stress_is_returned: Whether the caller hands out a stress required by
+                the predictor. Callers that never do (the ASE calculator, JAX-MD)
+                pass `False`; see `check_external_charges_compatible`.
 
         Raises:
-            ValueError: If `graph` contains unseen atomic numbers or total charge.
+            ValueError: If `graph` contains unseen atomic numbers or total charge,
+                or carries nonzero external charges this force field cannot take
+                (see `check_external_charges_compatible`).
         """
         graph = self._apply_inference_context(graph)
 
@@ -313,22 +333,96 @@ class ForceField:
                 f"{sorted(self.allowed_atomic_numbers)}."
             )
 
-        if getattr(self.config, "use_total_charge_embedding", False):
-            if graph.globals.charge is None:
-                raise ValueError(
-                    "Model was configured with `use_total_charge_embedding=True` "
-                    "but `graph.globals.charge` is None. Set the total charge on input "
-                    "structures, or pass `set_none_charges_to_zero` where available."
-                )
-            allowed_charges = set(self.dataset_info.available_total_charges)
-            charges = set(np.asarray(graph.globals.charge).tolist())
-            unseen_charges = charges - allowed_charges
-            if len(unseen_charges) > 0:
-                raise ValueError(
-                    "Structure has total charge(s) not seen during training: "
-                    f"{sorted(unseen_charges)}. Model supports: "
-                    f"{sorted(allowed_charges)}."
-                )
+        self._check_total_charge_compatible(graph)
+
+        if graph.has_nonzero_external_charges():
+            self.check_external_charges_compatible(
+                stress_is_returned=stress_is_returned
+            )
+
+    def check_total_charge_compatible(self, graph: Graph) -> None:
+        """Check that the total charge of the input graph was seen in training.
+
+        The part of `check_graph_compatible` that can change from one step of a
+        simulation to the next while the atoms stay the same, so a caller that
+        has checked the atoms once can check only this on later structures. Any
+        attached inference context is applied first. A no-op unless the model
+        embeds the total charge.
+
+        Args:
+            graph: The input graph to validate against this force field.
+
+        Raises:
+            ValueError: If the model embeds the total charge and `graph` carries
+                none, or one not seen during training.
+        """
+        if not getattr(self.config, "use_total_charge_embedding", False):
+            return
+        self._check_total_charge_compatible(self._apply_inference_context(graph))
+
+    def _check_total_charge_compatible(self, graph: Graph) -> None:
+        """`check_total_charge_compatible` on a graph that already has the
+        inference context applied."""
+        if not getattr(self.config, "use_total_charge_embedding", False):
+            return
+        if graph.globals.charge is None:
+            raise ValueError(
+                "Model was configured with `use_total_charge_embedding=True` "
+                "but `graph.globals.charge` is None. Set the total charge on input "
+                "structures, or pass `set_none_charges_to_zero` / "
+                "`set_none_charge_to_zero` where available."
+            )
+        allowed_charges = set(self.dataset_info.available_total_charges)
+        charges = set(np.asarray(graph.globals.charge).tolist())
+        unseen_charges = charges - allowed_charges
+        if len(unseen_charges) > 0:
+            raise ValueError(
+                "Structure has total charge(s) not seen during training: "
+                f"{sorted(unseen_charges)}. Model supports: "
+                f"{sorted(allowed_charges)}."
+            )
+
+    def check_external_charges_compatible(
+        self, stress_is_returned: bool = True
+    ) -> None:
+        """Check that this force field can take a structure with an external field.
+
+        The single rule set for nonzero external charges, shared by inference,
+        simulation and training (absent and all-zero charges need no check, see
+        `Graph.has_nonzero_external_charges`):
+
+        - the model must consume them, i.e. have a `Polar` electrostatics step;
+          whether it saw external charges during training does not matter, as its
+          response to them is physical rather than learned;
+        - external charges only apply to non-periodic systems, so the model must
+          not return a stress (or pressure): its strain derivative would deform the
+          nodes but not the external charges.
+
+        Args:
+            stress_is_returned: Whether a stress required by the predictor is handed
+                out. `False` where it is not: the ASE calculator does not
+                implement stress, JAX-MD returns zero stress, and training only
+                compares it to stress labels, which a non-periodic structure does
+                not carry.
+
+        Raises:
+            ValueError: If the model ignores external charges, or returns a stress.
+        """
+        # Legacy v1 configs do not derive from `MLIPNetworkConfig`, which declares
+        # this property.
+        if not getattr(self.config, "uses_external_charges", False):
+            raise ValueError(
+                "Structure carries external charges, but this model ignores them: "
+                "only models with a `Polar` electrostatics step consume "
+                "`globals.external_charges`."
+            )
+        if stress_is_returned and self.predictor.required_properties.stress:
+            raise ValueError(
+                "Stress and pressure are not defined for a structure carrying "
+                "external charges, which only apply to non-periodic systems. "
+                "Drop `stress` from the required properties, e.g. with "
+                "`force_field.replace_required_properties(...)`."
+            )
 
     def prepare_experts_for_inference(self) -> Self:
         """Contract MoE expert parameters for a fixed inference context.

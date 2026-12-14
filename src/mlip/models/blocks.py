@@ -15,7 +15,7 @@
 import functools
 import logging
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, TypeAlias
 
 import e3j
 import e3nn_jax as e3nn
@@ -118,7 +118,8 @@ class ChargeIndexAssignmentBlock:
             raise ValueError(
                 "Model was configured with `use_total_charge_embedding=True` but "
                 "`graph.globals.charge` is None. Set the total charge on input "
-                "structures, or pass `set_none_charges_to_zero` where available."
+                "structures, or pass `set_none_charges_to_zero` / "
+                "`set_none_charge_to_zero` where available."
             )
         with jax.ensure_compile_time_eval():
             available_total_charges = jnp.array(
@@ -566,6 +567,8 @@ class MLP(nn.Module):
             Default is `lecun_normal`, to match default `nn.Dense` initializer.
         use_bias: Whether to include bias parameters in all layers.
         use_layer_norm: If true, use LayerNorm in each hidden layer.
+        layer_norm_epsilon: Epsilon added to the variance in each LayerNorm.
+            Default is 1e-12.
         normalize_activation: If true, wrap activation with e3nn.normalize_function.
         output_kernel_init: Initializer for the output layer. Default is `kernel_init`.
     """
@@ -575,6 +578,7 @@ class MLP(nn.Module):
     kernel_init: Initializer | GradientScaledKernelInit
     use_bias: bool = False
     use_layer_norm: bool = False
+    layer_norm_epsilon: float = 1e-12
     normalize_activation: bool = False
     output_kernel_init: Initializer | GradientScaledKernelInit | None = None
 
@@ -621,7 +625,7 @@ class MLP(nn.Module):
         self.scales = scales
 
         self.layer_norms = (
-            [nn.LayerNorm(epsilon=1e-12) for _ in layers[:-1]]
+            [nn.LayerNorm(epsilon=self.layer_norm_epsilon) for _ in layers[:-1]]
             if self.use_layer_norm
             else []
         )
@@ -749,3 +753,114 @@ class MaskPaddedNodeOutputsBlock(nn.Module):
             for name in self.feature_names
         }
         return graph.update_node_features(**updates)
+
+
+# Equivariant data types which can be mapped to e3nn. `e3nn_jax` orders the `1o`
+# components as (x, y, z), which is also the order ViSNet and eSEN produce their
+# vector features in, so no permutation is ever needed (verified by rotating the
+# inputs and comparing each model's own transformed features).
+_IntoIrreps: TypeAlias = e3nn.Irreps | str
+
+
+class LatentProjectionBlock(nn.Module):
+    """Linear projection of input(s) to a common `e3nn.IrrepsArray` target.
+
+    Equivariant data types (as xyz coordinates) can be linearly mapped
+    to the target space by the `source_irreps` flags. Typical non-trivial
+    use is intended as:
+
+    .. code:: python
+
+        latent_projection = LatentProjectionBlock(
+            source_irreps=("0e", "1o"),
+            source_feature_name=("latent_scalars", "latent_vectors"),
+            target_irreps="128x0e + 128x1o",
+        )
+
+    Args:
+        source_irreps: Input type flag(s), one per source feature. An
+            `e3nn.Irreps` selects the `IrrepsArray` path; the strings `"0e"` and
+            `"1o"` handle raw `jax.Array` scalar and vector features. `"1o"`
+            expects the components in `(x, y, z)` order, which is what
+            `e3nn_jax` uses and what the backbones produce, so no permutation is
+            applied.
+        target_irreps: The single target representation to project to.
+        source_feature_name: (list of) input key(s), defaults to `"latent"`.
+        target_feature_name: output key, defaults to `"latent"`. Backbones run
+            this projection late enough in their forward pass that overwriting
+            `latent` cannot clobber features their readouts still consume.
+    """
+
+    source_irreps: _IntoIrreps | tuple[_IntoIrreps, ...]
+    target_irreps: e3nn.Irreps | str
+    layout: Layout
+
+    source_feature_name: str | tuple[str, ...] = "latent"
+    target_feature_name: str = "latent"
+
+    kernel_init: str = "FAN_IN"
+    rescale_gradients: bool = True
+
+    @nn.compact
+    def __call__(self, graph: Graph) -> Graph:
+
+        # Map singleton source to [source]. A single `e3nn.Irreps` source is
+        # itself a `tuple` (and flax further freezes it to a plain tuple of
+        # `MulIrrep`), so the singleton case is keyed off `source_feature_name`
+        # instead: a bare `str` name pairs with one source, a tuple with many.
+        if isinstance(self.source_feature_name, str):
+            source_irreps = (self.source_irreps,)
+            source_keys = (self.source_feature_name,)
+        else:
+            source_irreps = self.source_irreps
+            source_keys = self.source_feature_name
+
+        # Alias Linear with current option for readability.
+        _Linear = functools.partial(
+            e3j.linen.Linear,
+            layout=self.layout,
+            kernel_init=self.kernel_init,
+            rescale_gradients=self.rescale_gradients,
+        )
+
+        # Accumulate source irreps projections in latent
+        latent: e3nn.IrrepsArray | int = 0
+
+        for src, key in zip(source_irreps, source_keys):
+            hidden = graph.nodes.features[key]
+
+            if isinstance(hidden, e3nn.IrrepsArray):
+                # Project and accumulate IrrepsArray
+                proj = _Linear(hidden.irreps, self.target_irreps)
+                latent_i = proj(hidden.array)
+
+            elif src == "0e" and isinstance(hidden, jax.Array):
+                # Embed scalars into target_irreps
+                _, num_channels = hidden.shape
+                proj = _Linear(f"{num_channels}x0e", self.target_irreps)
+                latent_i = proj(hidden)
+
+            elif src == "1o" and isinstance(hidden, jax.Array):
+                assert hidden.shape[1] >= 3, f"{src} expects >=3 components on axis 1."
+                num_nodes, _, num_channels = hidden.shape
+                hidden = hidden[:, 0:3, :]
+                vec = jnp.transpose(hidden, (0, 2, 1)).reshape(
+                    num_nodes, 3 * num_channels
+                )
+                proj = _Linear(f"{num_channels}x1o", self.target_irreps)
+                latent_i = proj(vec)
+
+            else:
+                raise ValueError(
+                    f"Cannot project {src} with non IrrepsArray input ({type(hidden)})"
+                )
+            latent += latent_i
+
+        # Wrap the accumulated projection as an equivariant IrrepsArray so
+        # downstream networks (e.g. `Polar`) can `.filter(...)` on it.
+        node_update = {
+            self.target_feature_name: e3nn.IrrepsArray(
+                e3nn.Irreps(self.target_irreps), latent
+            ),
+        }
+        return graph.update_node_features(**node_update)

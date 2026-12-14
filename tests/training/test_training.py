@@ -24,6 +24,7 @@ import numpy as np
 import optax
 import pytest
 
+from mlip.data.chemical_system import ChemicalSystem
 from mlip.data.chemical_systems_readers.extxyz_reader import ExtxyzReader
 from mlip.data.configs import GraphDatasetBuilderConfig
 from mlip.data.graph_dataset import GraphDataset
@@ -481,3 +482,178 @@ def test_training_stops_on_nan_when_enabled(
 
     assert training_loop.training_diverged is terminate_on_nan
     assert training_loop.epoch_number == expected_final_epoch
+
+
+@pytest.mark.parametrize("step_settings", [[False, False], [True, False]])
+def test_best_model_restores_each_chained_step_atomic_energies(
+    polar_force_field, setup_datasets_for_training, tmp_path, step_settings
+):
+    """With atomic energies removed from the data, training switches them off on
+    every step, and `best_model` must give each step of a chain its own setting
+    back rather than the chain-level default."""
+    train_set, valid_set = setup_datasets_for_training
+    chained_ff = polar_force_field.replace_config(
+        subconfig=[
+            step.model_copy(update={"add_atomic_energies": setting})
+            for step, setting in zip(polar_force_field.config.subconfig, step_settings)
+        ]
+    )
+    chained_ff = _switch_on_formation_energies(chained_ff)
+
+    training_loop = TrainingLoop(
+        train_dataset=train_set,
+        validation_dataset=valid_set,
+        force_field=chained_ff,
+        loss=HuberLoss(lambda x: 1.0, lambda x: 1.0, lambda x: 0),
+        optimizer=optax.sgd(learning_rate=LEARNING_RATE),
+        config=TrainingLoop.Config(num_epochs=1),
+        io_handler=TrainingIOHandler(TrainingIOHandler.Config(checkpoint_dir=tmp_path)),
+    )
+
+    def _step_settings(force_field):
+        return [step.add_atomic_energies for step in force_field.config.subconfig]
+
+    assert _step_settings(training_loop.force_field) == [False, False]
+    assert _step_settings(training_loop.best_model) == step_settings
+
+
+def _external_charge_dataset(graph, charge):
+    graph = graph.replace_globals(
+        external_charges=np.array([[charge]]),
+        external_charge_positions=np.array([[[0.0, 0.0, 6.0]]]),
+    )
+    return GraphDataset(
+        [graph, graph], batch_size=1, max_n_node=25, max_n_edge=145, shuffle=False
+    )
+
+
+def _training_loop(force_field, train_set, validation_set, tmp_path):
+    return TrainingLoop(
+        train_dataset=train_set,
+        validation_dataset=validation_set,
+        force_field=force_field,
+        loss=MSELoss(lambda x: 1.0, lambda x: 1.0, lambda x: 0),
+        optimizer=optax.sgd(learning_rate=LEARNING_RATE),
+        config=TrainingLoop.Config(num_epochs=1, run_eval_at_start=False),
+        io_handler=TrainingIOHandler(TrainingIOHandler.Config(checkpoint_dir=tmp_path)),
+    )
+
+
+@pytest.mark.parametrize("split_with_charges", ["training", "validation", "test"])
+def test_training_refuses_external_charges_for_a_model_that_ignores_them(
+    quadratic_force_field, setup_system, tmp_path, split_with_charges
+):
+    """A model without a `Polar` step would silently fit, or be scored on, data
+    whose external charges it never sees, while inference and simulation refuse
+    them. Each split is checked once, before any batch is run."""
+    _, graph = setup_system
+    plain = _external_charge_dataset(graph, 0.0)
+    charged = _external_charge_dataset(graph, 1.0)
+    pick = {"training": plain, "validation": plain, "test": plain}
+    pick[split_with_charges] = charged
+
+    match = f"The {split_with_charges} dataset is incompatible.*external charges"
+    with pytest.raises(ValueError, match=match):
+        training_loop = _training_loop(
+            quadratic_force_field, pick["training"], pick["validation"], tmp_path
+        )
+        training_loop.test(pick["test"])
+
+
+def test_training_accepts_all_zero_external_charges_for_any_model(
+    quadratic_force_field, setup_system, tmp_path
+):
+    """All-zero external charges apply no field, as in inference and simulation."""
+    _, graph = setup_system
+    dataset = _external_charge_dataset(graph, 0.0)
+    training_loop = _training_loop(quadratic_force_field, dataset, dataset, tmp_path)
+    training_loop.run()
+    training_loop.test(dataset)
+
+
+class _UnreportingDataset:
+    """A dataset that does not report `has_nonzero_external_charges`, like a
+    custom iterable of batches."""
+
+    def __init__(self, dataset):
+        self._dataset = dataset
+
+    def __getattr__(self, name):
+        if name == "has_nonzero_external_charges":
+            raise AttributeError(name)
+        return getattr(self._dataset, name)
+
+    def __iter__(self):
+        return iter(self._dataset)
+
+    def __len__(self):
+        return len(self._dataset)
+
+
+@pytest.mark.parametrize("split_with_charges", ["training", "validation", "test"])
+def test_training_checks_batches_of_a_dataset_that_does_not_report_charges(
+    quadratic_force_field, setup_system, tmp_path, split_with_charges
+):
+    """A dataset that cannot report its external charges up front has its batches
+    checked as they are run, rather than going unchecked."""
+    _, graph = setup_system
+    plain = _UnreportingDataset(_external_charge_dataset(graph, 0.0))
+    charged = _UnreportingDataset(_external_charge_dataset(graph, 1.0))
+    pick = {"training": plain, "validation": plain, "test": plain}
+    pick[split_with_charges] = charged
+    training_loop = _training_loop(
+        quadratic_force_field, pick["training"], pick["validation"], tmp_path
+    )
+
+    match = f"The {split_with_charges} dataset is incompatible.*external charges"
+    with pytest.raises(ValueError, match=match):
+        training_loop.run()
+        training_loop.test(pick["test"])
+
+
+def test_polar_model_trains_on_external_charges(
+    polar_force_field, setup_system, tmp_path
+):
+    """A chained `Polar` model trains on data carrying external charges."""
+    atoms = setup_system[0].copy()
+    atoms.info["external_charges"] = np.array([1.0, -0.5])
+    atoms.info["external_charge_positions"] = atoms.positions.mean(0) + np.array([
+        [0.0, 0.0, 6.0],
+        [5.0, 0.0, 0.0],
+    ])
+    graph = Graph.from_chemical_system(
+        ChemicalSystem.from_ase_atoms(atoms),
+        polar_force_field.cutoff_distance,
+        long_range_cutoff_angstrom=polar_force_field.long_range_cutoff_distance,
+    ).replace_globals(charge=np.array([0.0]), spin_multiplicity=np.array([1]))
+    dataset = GraphDataset(
+        [graph, graph],
+        batch_size=1,
+        max_n_node=25,
+        max_n_edge=145,
+        max_n_edge_long_range=200,
+        shuffle=False,
+    )
+    training_loop = TrainingLoop(
+        train_dataset=dataset,
+        validation_dataset=dataset,
+        force_field=polar_force_field,
+        loss=MSELoss(lambda x: 1.0, lambda x: 1.0, lambda x: 0),
+        optimizer=optax.sgd(learning_rate=1e-3),
+        config=TrainingLoop.Config(num_epochs=1, run_eval_at_start=False),
+        io_handler=TrainingIOHandler(TrainingIOHandler.Config(checkpoint_dir=tmp_path)),
+    )
+    losses = []
+    original_step = training_loop.training_step
+
+    def recording_step(state, batch, epoch):
+        new_state, metrics = original_step(state, batch, epoch)
+        losses.append(float(metrics["loss"]))
+        return new_state, metrics
+
+    training_loop.training_step = recording_step
+
+    training_loop.run()
+
+    assert len(losses) == 2
+    assert np.all(np.isfinite(losses))

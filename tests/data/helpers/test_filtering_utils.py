@@ -28,6 +28,7 @@ from mlip.data.helpers.filtering_utils import (
     filter_systems_with_unseen_charge,
     process_chemical_systems,
     set_system_none_charges_to_zero,
+    set_system_none_spin_multiplicity_to_one,
 )
 
 
@@ -237,3 +238,13 @@ class TestBuilderConfigBasedPreprocessingFns:
         assert len(result) == 2
         assert result[0].charge == 0
         assert result[1].charge == 0
+
+    def test_set_system_none_spin_multiplicity_to_one(self):
+        sys1 = _make_system([1])
+        sys2 = _make_system([2])
+        sys2.spin_multiplicity = 3
+        fn = set_system_none_spin_multiplicity_to_one
+        result = fn([sys1, sys2])
+        assert len(result) == 2
+        assert result[0].spin_multiplicity == 1
+        assert result[1].spin_multiplicity == 3

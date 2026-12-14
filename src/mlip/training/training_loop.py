@@ -148,13 +148,25 @@ class TrainingLoop:
 
         self.force_field = force_field
         self.dataset_info = self.force_field.dataset_info
+
+        validation_sets = (
+            {f"validation {name!r}": ds for name, ds in validation_dataset.items()}
+            if isinstance(validation_dataset, dict)
+            else {"validation": validation_dataset}
+        )
+        self._check_external_charges_compatible({
+            "training": train_dataset,
+            **validation_sets,
+        })
         self.initial_params = self.force_field.params
         self.optimizer = optimizer
         self.config = config
 
         self._atomic_energies_removed = self.dataset_info.atomic_energies_removed
         if self._atomic_energies_removed:
-            self._original_e0s_setting = self.force_field.config.add_atomic_energies
+            # Kept whole rather than as one flag, so `best_model` restores each
+            # step of a chained network to its own setting.
+            self._original_predictor = self.force_field.predictor
             self.force_field = self.force_field.replace_config(
                 add_atomic_energies=False
             )
@@ -268,7 +280,10 @@ class TrainingLoop:
         metrics: list = self._restored_intra_epoch_metrics
         self._restored_intra_epoch_metrics = []
 
+        check_batch = self._make_batch_check(self.train_dataset, "training")
         for batch in self.train_dataset:
+            if check_batch is not None:
+                check_batch(batch)
             updated_training_state, _metrics = self.training_step(
                 self.training_state, batch, self.epoch_number
             )
@@ -300,6 +315,76 @@ class TrainingLoop:
         logger.debug(
             "Logging after epoch %s done in %.2f sec.", self.epoch_number, logging_time
         )
+
+    def _check_external_charges_compatible(
+        self, datasets: dict[SubsetName, GraphDatasetLike]
+    ) -> None:
+        """Refuse datasets with nonzero external charges the model cannot take.
+
+        Applies `ForceField.check_external_charges_compatible`, the rules shared
+        with inference and simulation, once per dataset from the flag the dataset
+        computes on the host when it is built, so no batch is copied back from the
+        devices. The stress rule is left out: training only compares a predicted
+        stress to stress labels, which a non-periodic structure does not carry.
+
+        Args:
+            datasets: The datasets to check, keyed by the name of their split.
+
+        Raises:
+            ValueError: If a dataset carries nonzero external charges that the model
+                cannot take.
+        """
+        for name, dataset in datasets.items():
+            # A dataset that does not report it (e.g. a custom iterable of
+            # batches) has its batches checked as they are run instead, see
+            # `_make_batch_check`.
+            has_charges = getattr(dataset, "has_nonzero_external_charges", None)
+            if has_charges is not None and has_charges():
+                self._refuse_external_charges_if_incompatible(name)
+
+    def _refuse_external_charges_if_incompatible(self, name: SubsetName) -> None:
+        """Apply `ForceField.check_external_charges_compatible` to the `name`
+        dataset, known to carry nonzero external charges, without the stress rule
+        (see `_check_external_charges_compatible`)."""
+        try:
+            self.force_field.check_external_charges_compatible(stress_is_returned=False)
+        except ValueError as error:
+            raise ValueError(f"The {name} dataset is incompatible: {error}") from (
+                error
+            )
+
+    def _make_batch_check(
+        self, dataset: GraphDatasetLike, name: SubsetName
+    ) -> Callable[[Graph], None] | None:
+        """Return a per-batch external-charge check for a dataset that could not
+        be checked up front, or `None` if it needs none.
+
+        A dataset reporting `has_nonzero_external_charges` was already checked as
+        a whole (`_check_external_charges_compatible`), and a model consuming
+        external charges takes any. Otherwise each batch is checked as it is run:
+        free for a batch without the field, while one carrying it has its charges
+        read on the host to tell a field from all-zero padding.
+        """
+        if hasattr(dataset, "has_nonzero_external_charges"):
+            return None
+        if self.force_field.config.uses_external_charges:
+            return None
+
+        def _check(batch: Graph) -> None:
+            charges = batch.globals.external_charges
+            if charges is None:
+                return
+            # Only this process's shards: a multi-host batch is not fully
+            # addressable, and any process refusing stops the run.
+            values = (
+                [shard.data for shard in charges.addressable_shards]
+                if isinstance(charges, jax.Array)
+                else [charges]
+            )
+            if any(np.any(np.asarray(value) != 0) for value in values):
+                self._refuse_external_charges_if_incompatible(name)
+
+        return _check
 
     def _make_training_step(self) -> Callable:
         """Function to return the training step that will then be set to
@@ -386,6 +471,10 @@ class TrainingLoop:
                 self.io_handler,
                 is_test_set=False,
                 subset_name=subset_name,
+                check_batch=self._make_batch_check(
+                    val_set,
+                    f"validation {subset_name!r}" if subset_name else "validation",
+                ),
             )
             eval_losses.append(_eval_loss)
 
@@ -435,6 +524,7 @@ class TrainingLoop:
         Args:
             test_dataset: The test dataset (GraphDataset or PrefetchIterator).
         """
+        self._check_external_charges_compatible({"test": test_dataset})
         is_parallel = self._dataset_yields_parallel_batches(test_dataset)
         test_mesh = self._restrict_mesh_for_graph_dataset(
             test_dataset, is_parallel, self.mesh
@@ -461,6 +551,7 @@ class TrainingLoop:
             self.epoch_number,
             self.io_handler,
             is_test_set=True,
+            check_batch=self._make_batch_check(test_dataset, "test"),
         )
 
     @staticmethod
@@ -612,9 +703,7 @@ class TrainingLoop:
         params = jax.device_get(self._best_params)
 
         if self._atomic_energies_removed:
-            predictor = self.force_field.replace_config(
-                add_atomic_energies=self._original_e0s_setting
-            ).predictor
+            predictor = self._original_predictor
         else:
             predictor = self.force_field.predictor
 

@@ -24,8 +24,10 @@ from ase import Atoms
 from mlip.data.chemical_system import ChemicalSystem
 from mlip.graph import Graph, GraphEdges, GraphGlobals, GraphNodes
 from mlip.graph.batching_helpers import batch_graphs, pad_with_graphs
-from mlip.graph.edge_ordering import EdgeOrdering
-from mlip.models.charge_utils import compute_long_range_interactions
+from mlip.graph.edge_ordering import EdgeOrdering, interleaved_edge_permutation
+from mlip.models.electrostatics.electrostatic_utils import (
+    compute_coulomb_long_range_interactions,
+)
 
 WITH_SHIFTS_DISTANCE_CUTOFF = 0.11
 WITH_SHIFTS_ALLOWED_ATOMIC_NUMBERS = [1]
@@ -494,8 +496,8 @@ def test_pad_with_graphs_extends_edges_long_range(
     # element-by-element. (Padded entries with sender=receiver=0 and zero
     # shifts have distance 0 and are non-zero in the envelope, so we do NOT
     # compare totals — only the real prefix.)
-    interactions_padded = compute_long_range_interactions(padded)
-    interactions_unpadded = compute_long_range_interactions(g)
+    interactions_padded = compute_coulomb_long_range_interactions(padded)
+    interactions_unpadded = compute_coulomb_long_range_interactions(g)
     assert jnp.allclose(
         interactions_padded[:n_real_long_range],
         interactions_unpadded,
@@ -544,20 +546,6 @@ def unsorted_graph() -> Graph:
         receivers=receivers,
         n_edge=jnp.array([4]),
         n_node=jnp.array([3]),
-    )
-
-
-@pytest.fixture
-def unsorted_graph_with_long_range(unsorted_graph: Graph) -> Graph:
-    """`unsorted_graph`, plus a separate, differently-shuffled long-range edge set."""
-    senders_long_range = jnp.array([1, 2, 0])
-    receivers_long_range = jnp.array([2, 1, 1])
-    shifts_long_range = jnp.array([[2, 0, 0], [0, 2, 0], [0, 0, 2]], dtype=jnp.float32)
-    return unsorted_graph.replace(
-        senders_long_range=senders_long_range,
-        receivers_long_range=receivers_long_range,
-        n_edge_long_range=jnp.array([3]),
-        edges_long_range=GraphEdges(shifts=shifts_long_range),
     )
 
 
@@ -611,29 +599,109 @@ def test_sort_edges(unsorted_graph: Graph, ordering, sorted_field: str):
     assert _edge_tuples(sorted_graph) == _edge_tuples(unsorted_graph)
 
 
-@pytest.mark.parametrize(
-    "ordering, sorted_field",
-    [
-        (EdgeOrdering.SENDER, "senders_long_range"),
-        (EdgeOrdering.RECEIVER, "receivers_long_range"),
-    ],
-)
-def test_sort_edges_sorts_long_range_edges(
-    unsorted_graph_with_long_range: Graph, ordering, sorted_field: str
-):
-    sorted_graph = unsorted_graph_with_long_range.sort_edges(ordering)
+@pytest.fixture
+def shuffled_all_pairs_graph(unsorted_graph: Graph) -> Graph:
+    """A 4-node graph whose all-pairs long-range edges are shuffled."""
+    num_nodes = 4
+    pairs = [(i, j) for i in range(num_nodes) for j in range(num_nodes) if i != j]
+    order = np.random.default_rng(0).permutation(len(pairs))
+    senders = jnp.array([pairs[e][0] for e in order])
+    receivers = jnp.array([pairs[e][1] for e in order])
+    # Tag each edge's shift with its pair, to check shifts move with the indices.
+    shifts = jnp.stack([senders, receivers, jnp.zeros_like(senders)], -1)
+    return unsorted_graph.replace(
+        nodes=GraphNodes(
+            positions=jnp.zeros((num_nodes, 3)),
+            atomic_numbers=jnp.ones(num_nodes, dtype=int),
+        ),
+        n_node=jnp.array([num_nodes]),
+        senders_long_range=senders,
+        receivers_long_range=receivers,
+        n_edge_long_range=jnp.array([len(pairs)]),
+        edges_long_range=GraphEdges(shifts=shifts.astype(jnp.float32)),
+    )
 
-    field = np.asarray(getattr(sorted_graph, sorted_field))
-    assert np.all(np.diff(field) >= 0)
+
+@pytest.mark.parametrize("ordering", [EdgeOrdering.SENDER, EdgeOrdering.RECEIVER])
+def test_sort_edges_interleaves_long_range_edges(
+    shuffled_all_pairs_graph: Graph, ordering, assert_diagonal_order
+):
+    # Long-range edges are only gathered and scattered, so they take the interleaved
+    # order whatever `ordering` asks of the short-range edges: sorted senders or
+    # receivers would serialise the scatters of the backward pass on GPU.
+    sorted_graph = shuffled_all_pairs_graph.sort_edges(ordering)
+
+    assert_diagonal_order(
+        sorted_graph.senders_long_range, sorted_graph.receivers_long_range, 4
+    )
     # No long-range edge is lost, duplicated, or misaligned — only reordered.
     assert _long_range_edge_tuples(sorted_graph) == _long_range_edge_tuples(
-        unsorted_graph_with_long_range
+        shuffled_all_pairs_graph
     )
-    # Short-range edges are still sorted independently, as before.
-    short_range_field = np.asarray(
-        getattr(sorted_graph, sorted_field.split("_", maxsplit=1)[0])
+    # Short-range edges are still sorted as requested.
+    short_range_field = "senders" if ordering == EdgeOrdering.SENDER else "receivers"
+    assert np.all(np.diff(np.asarray(getattr(sorted_graph, short_range_field))) >= 0)
+
+
+def test_from_chemical_system_long_range_edges_are_diagonal(assert_diagonal_order):
+    num_atoms = 6
+    system = ChemicalSystem(
+        atomic_numbers=np.ones(num_atoms, dtype=int),
+        positions=np.array([[1.5 * i, 0.0, 0.0] for i in range(num_atoms)]),
     )
-    assert np.all(np.diff(short_range_field) >= 0)
+    graph = Graph.from_chemical_system(
+        system, graph_cutoff_angstrom=2.0, long_range_cutoff_angstrom=100.0
+    )
+
+    assert_diagonal_order(
+        graph.senders_long_range, graph.receivers_long_range, num_atoms
+    )
+    # Short-range edges keep the default sender ordering for e3j.
+    assert graph.ordering == EdgeOrdering.SENDER
+    assert np.all(np.diff(np.asarray(graph.senders)) >= 0)
+
+
+def test_sort_edges_interleaves_long_range_edges_per_graph(
+    shuffled_all_pairs_graph: Graph, assert_diagonal_order
+):
+    batched = batch_graphs([shuffled_all_pairs_graph] * 3)
+    padded = pad_with_graphs(
+        batched,
+        n_node=int(sum(batched.n_node)) + 2,
+        n_edge=int(sum(batched.n_edge)) + 2,
+        n_graph=5,
+        n_edge_long_range=int(sum(batched.n_edge_long_range)) + 4,
+    )
+    sorted_graph = padded.sort_edges(EdgeOrdering.SENDER)
+
+    # Each real graph's edges stay in its own slots, in interleaved order;
+    # the padding edges stay last.
+    senders = np.asarray(sorted_graph.senders_long_range)
+    receivers = np.asarray(sorted_graph.receivers_long_range)
+    for g in range(3):
+        edges = slice(12 * g, 12 * (g + 1))
+        assert_diagonal_order(senders[edges] - 4 * g, receivers[edges] - 4 * g, 4)
+    np.testing.assert_array_equal(senders[36:], 12)
+    np.testing.assert_array_equal(receivers[36:], 12)
+    assert _long_range_edge_tuples(sorted_graph) == _long_range_edge_tuples(padded)
+
+
+def test_interleaved_edge_permutation_puts_out_of_range_edges_last():
+    # JAX-MD pads its neighbour list with index `n_node`; those entries go last.
+    senders = jnp.array([3, 0, 1, 3, 2, 0])
+    receivers = jnp.array([3, 1, 0, 3, 0, 2])
+    sigma = interleaved_edge_permutation(
+        senders, receivers, jnp.array([3]), jnp.array([6]), xp=jnp
+    )
+    np.testing.assert_array_equal(senders[sigma][-2:], [3, 3])
+    np.testing.assert_array_equal(receivers[sigma][-2:], [3, 3])
+    # The numpy path gives the same permutation.
+    np.testing.assert_array_equal(
+        sigma,
+        interleaved_edge_permutation(
+            np.asarray(senders), np.asarray(receivers), np.array([3]), np.array([6])
+        ),
+    )
 
 
 def test_sort_edges_default_is_sender(unsorted_graph: Graph):
@@ -651,3 +719,179 @@ def test_sort_edges_none_does_not_reorder(unsorted_graph: Graph):
     assert result.ordering == EdgeOrdering.NONE
     np.testing.assert_array_equal(result.senders, already_tagged.senders)
     np.testing.assert_array_equal(result.receivers, already_tagged.receivers)
+
+
+def test_graph_from_chemical_system_carries_external_charges():
+    system = ChemicalSystem(
+        atomic_numbers=np.array([8, 1, 1]),
+        positions=np.array([[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]], dtype=float),
+        external_charges=np.array([1.0, -1.0]),
+        external_charge_positions=np.array([[0.0, 0.0, 5.0], [0.0, 0.0, -5.0]]),
+    )
+    graph = Graph.from_chemical_system(system, graph_cutoff_angstrom=3.0)
+    assert graph.globals.external_charges.shape == (1, 2)
+    assert graph.globals.external_charge_positions.shape == (1, 2, 3)
+
+
+def test_graph_from_chemical_system_without_external_charges():
+    system = ChemicalSystem(
+        atomic_numbers=np.array([1, 1]),
+        positions=np.array([[0, 0, 0], [0.74, 0, 0]], dtype=float),
+    )
+    graph = Graph.from_chemical_system(system, graph_cutoff_angstrom=3.0)
+    assert graph.globals.external_charges is None
+    assert graph.globals.external_charge_positions is None
+
+
+@pytest.fixture
+def charged_dmso(setup_system) -> tuple[Atoms, Graph]:
+    """Dimethyl sulfoxide carrying random partial charges summing to +1."""
+    atoms, graph = setup_system
+    charges = np.random.default_rng(0).standard_normal(len(atoms))
+    charges = charges - charges.mean() + 1.0 / len(atoms)
+    return atoms, graph.replace_nodes(partial_charges=charges)
+
+
+def _reference_dipole(atoms: Atoms, charges, origin: str) -> np.ndarray:
+    positions = atoms.get_positions()
+    reference_point = (
+        atoms.get_center_of_mass() if origin == "center_of_mass" else positions.mean(0)
+    )
+    return np.einsum("i,ij->j", charges, positions - reference_point)
+
+
+@pytest.mark.parametrize("origin", ["barycenter", "center_of_mass"])
+def test_compute_dipole_moment_matches_reference(charged_dmso, origin):
+    atoms, graph = charged_dmso
+    dipole = graph.compute_dipole_moment(origin=origin)
+    np.testing.assert_allclose(
+        dipole[0],
+        _reference_dipole(atoms, graph.nodes.partial_charges, origin),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_compute_dipole_moment_origin_shift(charged_dmso):
+    """Moving the origin by `d` changes the dipole by `-Q d`, and by nothing when
+    the structure is neutral."""
+    atoms, graph = charged_dmso
+    shift = atoms.get_center_of_mass() - atoms.get_positions().mean(0)
+    assert np.linalg.norm(shift) > 1e-2
+
+    barycenter = graph.compute_dipole_moment(origin="barycenter")
+    center_of_mass = graph.compute_dipole_moment(origin="center_of_mass")
+    np.testing.assert_allclose(center_of_mass - barycenter, -shift[None], atol=1e-5)
+
+    neutral = graph.replace_nodes(
+        partial_charges=graph.nodes.partial_charges - 1.0 / len(atoms)
+    )
+    np.testing.assert_allclose(
+        neutral.compute_dipole_moment(origin="center_of_mass"),
+        neutral.compute_dipole_moment(origin="barycenter"),
+        atol=1e-5,
+    )
+
+
+@pytest.mark.parametrize("origin", ["barycenter", "center_of_mass"])
+def test_compute_dipole_moment_adds_atomic_dipoles(charged_dmso, origin):
+    _, graph = charged_dmso
+    atomic_dipoles = np.random.default_rng(1).standard_normal((
+        graph.nodes.positions.shape[0],
+        3,
+    ))
+    with_dipoles = graph.compute_dipole_moment(
+        origin=origin, atomic_dipoles=atomic_dipoles
+    )
+    np.testing.assert_allclose(
+        with_dipoles - graph.compute_dipole_moment(origin=origin),
+        atomic_dipoles.sum(0)[None],
+        atol=1e-5,
+    )
+
+
+@pytest.mark.parametrize("origin", ["barycenter", "center_of_mass"])
+def test_compute_dipole_moment_batched_and_padded(charged_dmso, origin):
+    """Each graph of a padded batch gets its own origin, and padding stays finite."""
+    atoms, graph = charged_dmso
+    translated = graph.replace_nodes(
+        positions=graph.nodes.positions + np.array([3.0, -2.0, 7.0]),
+        partial_charges=graph.nodes.partial_charges - 2.0 / len(atoms),
+    )
+    batched = _batch_graphs_with_padding([graph, translated])
+    dipoles = batched.compute_dipole_moment(origin=origin)
+
+    np.testing.assert_allclose(
+        dipoles[:2],
+        jnp.concatenate([
+            graph.compute_dipole_moment(origin=origin),
+            translated.compute_dipole_moment(origin=origin),
+        ]),
+        atol=1e-4,
+    )
+    assert jnp.all(jnp.isfinite(dipoles))
+
+
+def test_compute_dipole_moment_about_barycenter_needs_no_atomic_numbers(
+    charged_dmso,
+):
+    atoms, graph = charged_dmso
+    without_numbers = graph.replace_nodes(atomic_numbers=None)
+    np.testing.assert_allclose(
+        without_numbers.compute_dipole_moment()[0],
+        _reference_dipole(atoms, graph.nodes.partial_charges, "barycenter"),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    with pytest.raises(ValueError, match="needs the graph's atomic numbers"):
+        without_numbers.compute_dipole_moment(origin="center_of_mass")
+
+
+def test_compute_dipole_moment_unknown_origin_raises(charged_dmso):
+    _, graph = charged_dmso
+    with pytest.raises(ValueError, match="Unknown multipole origin"):
+        graph.compute_dipole_moment(origin="nucleus")
+
+
+@pytest.mark.parametrize("origin", ["barycenter", "center_of_mass"])
+def test_from_chemical_system_derives_dipole_about_origin(charged_dmso, origin):
+    """A system with partial charges but no dipole gets one about `multipole_origin`."""
+    atoms, graph = charged_dmso
+    system = ChemicalSystem.from_ase_atoms(atoms)
+    system = system.model_copy(
+        update={"partial_charges": np.asarray(graph.nodes.partial_charges)}
+    )
+    derived = Graph.from_chemical_system(
+        system, WITH_SHIFTS_DISTANCE_CUTOFF, multipole_origin=origin
+    )
+    np.testing.assert_allclose(
+        derived.globals.dipole_moment[0],
+        _reference_dipole(atoms, graph.nodes.partial_charges, origin),
+        atol=1e-6,
+    )
+
+
+def test_from_chemical_system_derives_dipole_of_massless_system(charged_dmso):
+    """Atoms of atomic number 0 carry no mass, so a system made only of them has
+    no center of mass; its dipole is taken about zero, as on the JAX path."""
+    atoms, graph = charged_dmso
+    system = ChemicalSystem.from_ase_atoms(atoms)
+    system = system.model_copy(
+        update={
+            "atomic_numbers": np.zeros(len(atoms), dtype=int),
+            "partial_charges": np.asarray(graph.nodes.partial_charges),
+        }
+    )
+    derived = Graph.from_chemical_system(
+        system, WITH_SHIFTS_DISTANCE_CUTOFF, multipole_origin="center_of_mass"
+    )
+    np.testing.assert_allclose(
+        derived.globals.dipole_moment[0],
+        np.einsum("i,ij->j", graph.nodes.partial_charges, atoms.get_positions()),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        derived.globals.dipole_moment,
+        derived.compute_dipole_moment(origin="center_of_mass"),
+        atol=1e-5,
+    )

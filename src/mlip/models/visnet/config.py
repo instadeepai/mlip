@@ -52,11 +52,6 @@ class VisnetConfig(MLIPNetworkConfig):
         num_species: Deprecated, no longer has any effect. The number of species is
                      always inferred from the dataset info. Setting this to a value
                      other than `None` (default) will raise a deprecation warning.
-        predict_partial_charges: Whether the model will be trained to predict charges.
-        use_coulomb_term: Whether to use the Coulomb term in the model for long
-                          range interactions. Default is False.
-        use_total_charge_embedding: Whether to use the total charge embedding. Default
-                                    is False.
         embed_activation: Activation function for the embedding block. Default is
                         "silu".
         deterministic_scatter_ops: Whether to use deterministic scatter operations in
@@ -74,6 +69,12 @@ class VisnetConfig(MLIPNetworkConfig):
             cutoff). It also applies a single cutoff envelope to both the scalar and
             vector messages, so both vanish at the cutoff, and scales the attention
             logits by `1/sqrt(head_dim)`.
+        predict_partial_charges: Whether the model predicts per-node partial charges
+            (forced True when `use_coulomb_term` is set).
+        use_coulomb_term: Whether to use the Coulomb term in the model for long
+                          range interactions. Default is False.
+        use_total_charge_embedding: Whether to use the total charge embedding. Default
+                                    is False.
     """
 
     num_layers: PositiveInt = 4
@@ -88,16 +89,17 @@ class VisnetConfig(MLIPNetworkConfig):
     num_readout_heads: PositiveInt = 1
     radial_basis: RadialBasis | str = RadialBasis.EXPNORM
     num_species: PositiveInt | None = None
-    predict_partial_charges: bool = False
-    use_coulomb_term: bool = False
-    use_total_charge_embedding: bool = False
     embed_activation: Activation = Activation.SILU
     deterministic_scatter_ops: bool = False
     use_remat: bool = False
     use_legacy_visnet: bool = False
+    predict_partial_charges: bool = False
+    use_coulomb_term: bool = False
+    use_total_charge_embedding: bool = False
 
     @model_validator(mode="after")
-    def _enforce_partial_charges_for_coulomb_term(self) -> Self:
+    def _enforce_partial_charges_for_coulomb(self) -> Self:
+        """Coulomb mode requires per-node partial charges."""
         if self.use_coulomb_term:
             self.predict_partial_charges = True
         return self

@@ -11,6 +11,7 @@ This module contains all code related to dataset reading and processing.
     :maxdepth: 1
 
     graph
+    edge_ordering
     single_graph_dataset_builder
     graph_dataset_builder
     chemical_systems_readers/index

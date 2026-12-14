@@ -25,8 +25,10 @@ from jax_md import quantity
 from jax_md.dataclasses import dataclass as jax_compatible_dataclass
 from jax_md.partition import NeighborList
 
+from mlip.data.chemical_systems_readers.defaults import DEFAULT_PROPERTY_KEY_MAPPING
 from mlip.data.helpers.dynamically_batch import dynamically_batch
 from mlip.graph import Graph, GraphEdges
+from mlip.graph.batching_helpers import pad_external_charges
 from mlip.graph.edge_ordering import DEFAULT_EDGE_ORDERING
 from mlip.simulation.configs.jax_md_config import JaxMDSimulationConfig
 from mlip.simulation.enums import MDIntegrator, SimulationType
@@ -66,7 +68,8 @@ from mlip.simulation.utils import (
     has_simulation_exploded,
     positions_to_fractional,
     resolve_atoms_cell,
-    resolve_atoms_charge_for_model,
+    resolve_charge_and_spin_multiplicity,
+    warn_unused_external_charge_forces,
 )
 
 SingleOrBatchedArray: TypeAlias = np.ndarray | list[np.ndarray]
@@ -132,9 +135,13 @@ class JaxMDSimulationEngine(SimulationEngine):
         self._atoms = atoms
         self._force_field = force_field
 
-        self._atoms = resolve_atoms_charge_for_model(
-            self._atoms, force_field, config.set_none_charge_to_zero
+        self._atoms = resolve_charge_and_spin_multiplicity(
+            self._atoms,
+            force_field,
+            config.set_none_charge_to_zero,
+            config.set_none_spin_multiplicity_to_one,
         )
+        warn_unused_external_charge_forces(self._atoms)
 
         self.is_batched_sim = isinstance(atoms, list)
         self.is_md_simulation = self._config.simulation_type == SimulationType.MD
@@ -192,7 +199,8 @@ class JaxMDSimulationEngine(SimulationEngine):
             long_range_neighbors = None
 
         graph = self._init_base_graph(atoms, neighbors, long_range_neighbors)
-        force_field.check_graph_compatible(graph)
+        # JAX-MD returns zero stress.
+        force_field.check_graph_compatible(graph, stress_is_returned=False)
 
         system_state = self._system_state_from_neighbors(
             neighbors, long_range_neighbors
@@ -392,6 +400,23 @@ class JaxMDSimulationEngine(SimulationEngine):
                 boxes.append(None)
 
         none_mask = [b is None for b in boxes]
+        # Absent (missing or `None`) and all-zero external charges apply no
+        # field, see `Graph.has_nonzero_external_charges`. Read under the key the
+        # graph creation (`ChemicalSystem.from_ase_atoms`) reads them from.
+        external_charges_key = DEFAULT_PROPERTY_KEY_MAPPING["external_charges"]
+        has_external_charges = any(
+            (charges := atoms_i.info.get(external_charges_key)) is not None
+            and np.any(np.asarray(charges) != 0)
+            for atoms_i in atoms_list
+        )
+        if has_external_charges and not all(none_mask):
+            # JAX-MD simulates any cell as a periodic box, whatever `pbc` says,
+            # while external charges are only defined for open boundaries.
+            raise ValueError(
+                "JAX-MD simulates a structure with a cell in a periodic box, which "
+                "external charges do not support. Remove the cell (and any `box` "
+                "in the config) to simulate with external charges."
+            )
         if any(none_mask) and not all(none_mask):
             raise ValueError(
                 "For batched simulations, either all systems must have cells "
@@ -859,7 +884,8 @@ class JaxMDSimulationEngine(SimulationEngine):
             The base graph (either batched or unbatched).
         """
 
-        # Edges will be sorted by `create_graph_from_atoms_and_edges`
+        # Edges will be sorted (long-range ones interleaved) by
+        # `create_graph_from_atoms_and_edges`
         def _get_senders(nl):
             return jax.tree.map(get_neighbor_list_senders, nl, is_leaf=is_neighbor_list)
 
@@ -914,6 +940,7 @@ class JaxMDSimulationEngine(SimulationEngine):
                 g.replace(edges=dummy_edges, edges_long_range=dummy_lr_edges)
                 for g in graph
             ]
+            graph = pad_external_charges(graph)
             n_edge_long_range = None
             if graph[0].n_edge_long_range is not None:
                 n_edge_long_range = (

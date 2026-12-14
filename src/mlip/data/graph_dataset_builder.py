@@ -24,7 +24,11 @@ from mlip.data.chemical_systems_readers.chemical_systems_reader import (
     ChemicalSystemsReader,
 )
 from mlip.data.configs import GraphDatasetBuilderConfig
-from mlip.data.dataset_info import DatasetInfo, check_compatibility_of_ds_info
+from mlip.data.dataset_info import (
+    DatasetInfo,
+    apply_preset_multipole_origin,
+    check_compatibility_of_ds_info,
+)
 from mlip.data.graph_dataset import GraphDataset
 from mlip.data.helpers.atomic_energies import remove_e0s_from_graphs
 from mlip.data.helpers.data_prefetching import (
@@ -45,6 +49,7 @@ from mlip.data.helpers.type_aliases import (
 )
 from mlip.data.single_graph_dataset_builder import SingleGraphDatasetBuilder
 from mlip.graph import Graph
+from mlip.typing import MultipoleOrigin
 from mlip.utils.multihost import create_device_mesh
 
 logger = logging.getLogger("mlip")
@@ -130,6 +135,8 @@ class GraphDatasetBuilder:
         self._dataset_info = None
         self.datasets = None
         self._readers = readers
+        if dataset_info is not None:
+            builder_config = apply_preset_multipole_origin(builder_config, dataset_info)
         self._builder_config = builder_config
         self._preloaded_systems: dict[int, list] | None = None
         if isinstance(mode, str):
@@ -559,9 +566,9 @@ class GraphDatasetBuilder:
                 if subsplit_name in subdatasets
             ]
             filtered_n_edge_long_range = [
-                ds.n_edge_long_range
+                ds.max_n_edge_long_range
                 for ds in matching
-                if ds.n_edge_long_range is not None
+                if ds.max_n_edge_long_range is not None
             ]
             if len(filtered_n_edge_long_range) == 0:
                 merged_max_n_edge_long_range = None
@@ -670,6 +677,27 @@ class GraphDatasetBuilder:
         return max(cutoffs)
 
     @staticmethod
+    def _merge_multipole_origins(dataset_infos: list[DatasetInfo]) -> MultipoleOrigin:
+        """Return the multipole origin shared by every dataset.
+
+        The dipoles of all datasets are compared with the model's about a single
+        origin, so a dataset expressed about another one would be fitted with a
+        `-Q d` bias on its charged structures.
+
+        Raises:
+            ValueError: If the datasets do not all use the same origin.
+        """
+        if len({ds.multipole_origin for ds in dataset_infos}) > 1:
+            origins = ", ".join(
+                f"{ds.dataset_name}: {ds.multipole_origin!r}" for ds in dataset_infos
+            )
+            raise ValueError(
+                f"All datasets must use the same multipole origin, got {origins}. "
+                "Set `multipole_origin` in the builder config to match."
+            )
+        return dataset_infos[0].multipole_origin
+
+    @staticmethod
     def _merge_total_charge_sets(
         dataset_infos: list[DatasetInfo],
     ) -> set[int] | None:
@@ -714,6 +742,7 @@ class GraphDatasetBuilder:
             scaling_mean=dataset_infos[0].scaling_mean,
             scaling_stdev=dataset_infos[0].scaling_stdev,
             atomic_energies_removed=dataset_infos[0].atomic_energies_removed,
+            multipole_origin=cls._merge_multipole_origins(dataset_infos),
         )
 
     @classmethod
@@ -727,6 +756,7 @@ class GraphDatasetBuilder:
         return dataset_infos[0].model_copy(
             update={
                 "dataset_name": [ds.dataset_name for ds in dataset_infos],
+                "multipole_origin": cls._merge_multipole_origins(dataset_infos),
                 # `num_graphs` is a scalar on `DatasetInfo`, so sum across
                 # datasets rather than emitting a list (which pydantic would
                 # reject on reload).

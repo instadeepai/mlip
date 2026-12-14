@@ -39,9 +39,13 @@ def create_graph_from_atoms_and_edges(
     method is only called once at the start of the simulation, then an update function
     (e.g. `update_graph_in_simulation_step`) is used at each step.
 
-    This function leaves the edge shifts of the graph empty and populates the
-    displacement function instead. The total `charge` is read from `atoms.info`
-    so that charge-aware models can apply a charge correction.
+    This function will leave the shifts of the graph empty and will populate the
+    displacement function in the graph object instead. The total `charge` and the
+    `spin_multiplicity` are read from `atoms.info` via
+    :meth:`ChemicalSystem.from_ase_atoms` so that charge-aware models (e.g. with a
+    Coulomb energy head) can apply the partial-charge correction, and
+    spin-resolved ones (e.g. a polar tail) can equilibrate their two spin
+    channels. Either is left as `None` when the structure does not carry it.
 
     Args:
         atoms: The `ase.Atoms` object of the system.
@@ -56,8 +60,10 @@ def create_graph_from_atoms_and_edges(
                             the resulting graph will carry a long-range neighbor
                             list using `displacement_fun` for vector computation.
         receivers_long_range: Optional receiver indexes of the long-range edges.
-        ordering: Edge ordering to be enforced on the output graph. This is applied
-            via `graph.sort_edges(ordering)` after the initial graph is constructed.
+        ordering: Ordering of the output graph's short-range edges, applied via
+            `graph.sort_edges(ordering)` after the initial graph is constructed;
+            that call also puts the long-range edges in interleaved order, unless
+            `ordering` is NONE.
 
     Returns:
         The graph representing the system.
@@ -98,6 +104,17 @@ def create_graph_from_atoms_and_edges(
                 weight=jnp.asarray(1.0),
                 charge=jnp.asarray(chem_system.charge)
                 if chem_system.charge is not None
+                else None,
+                spin_multiplicity=jnp.asarray(chem_system.spin_multiplicity)
+                if chem_system.spin_multiplicity is not None
+                else None,
+                external_charges=jnp.asarray(chem_system.external_charges)
+                if chem_system.external_charges is not None
+                else None,
+                external_charge_positions=jnp.asarray(
+                    chem_system.external_charge_positions
+                )
+                if chem_system.external_charge_positions is not None
                 else None,
             ),
         ),

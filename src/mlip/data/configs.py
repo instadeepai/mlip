@@ -16,6 +16,8 @@
 import pydantic
 from typing_extensions import Annotated
 
+from mlip.typing import MultipoleOrigin
+
 PositiveInt = Annotated[int, pydantic.Field(gt=0)]
 PositiveFloat = Annotated[float, pydantic.Field(gt=0)]
 
@@ -74,16 +76,22 @@ class GraphDatasetBuilderConfig(pydantic.BaseModel):
                                  elements in the list. Default is `None` (no filter).
         allowed_charges: List of allowed total charges to filter the dataset by during
                          preprocessing, will remove all systems with charges not in
-                         the list. Default is `None` (no filter).
+                         the list. Applied after `set_none_charges_to_zero`, so a
+                         system without a total charge counts as neutral. Default is
+                         `None` (no filter).
         excluded_charges: List of excluded total charges to filter the dataset by during
                           preprocessing, will remove all systems with charges in
-                          the list. Default is `None` (no filter).
+                          the list. Applied after `set_none_charges_to_zero`, so a
+                          system without a total charge counts as neutral. Default
+                          is `None` (no filter).
         ensure_no_unseen_total_charges: Whether to ensure that no unseen total charges
                                         are present in the dataset based on the allowed
                                         charges provided by the `dataset_info`.
                                         Default is `False`.
         set_none_charges_to_zero: Whether to set None total charges to zero during
-                                  preprocessing. Default is `False`.
+                                  preprocessing. Default is `True`.
+        set_none_spin_multiplicity_to_one: Whether to set None total spin multiplicity
+                                  to one during preprocessing. Default is `True`.
         homogenize: If `True`, the resulting
                     :class:`GraphDataset` will pad any missing
                     `Prediction`-targeted optional fields (e.g. `stress`,
@@ -102,6 +110,13 @@ class GraphDatasetBuilderConfig(pydantic.BaseModel):
             Readers are parallelized across datasets and splits, and also for reading
             chunks of each file where supported (e.g. with `Hdf5Reader`). Note that
             maximum RAM usage increases with additional workers. Default is 1.
+        multipole_origin: Reference point about which the dataset's multipole
+            moments (currently the dipole) are expressed: `"barycenter"` (mean
+            atomic position) or `"center_of_mass"`. Stored in the computed
+            `DatasetInfo`, and used for the dipole moments derived from partial
+            charges when a system has none. For the dipole it only matters for
+            charged systems. When left unset and a preset `DatasetInfo` is given,
+            the preset's origin is used. Default is `"barycenter"`.
     """
 
     graph_cutoff_angstrom: PositiveFloat = 5.0
@@ -128,10 +143,13 @@ class GraphDatasetBuilderConfig(pydantic.BaseModel):
 
     # Total charge preprocessing options:
     ensure_no_unseen_total_charges: bool = False
-    set_none_charges_to_zero: bool = False
+    set_none_charges_to_zero: bool = True
+    set_none_spin_multiplicity_to_one: bool = True
 
     homogenize: bool = False
 
     discard_graphs_without_edges: bool = True
 
     num_reader_workers: PositiveInt = 1
+
+    multipole_origin: MultipoleOrigin = "barycenter"

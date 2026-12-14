@@ -177,13 +177,54 @@ filter_systems_without_charge = filter_systems_by(
 )
 
 
+def warn_defaulted_global(num_structures: int, message: str) -> None:
+    """Warn, once, that `num_structures` structures had a global defaulted.
+
+    Shared by the dataset builder, the simulation engines and batched inference so
+    that the warning reads the same whichever emitted it.
+
+    Args:
+        num_structures: How many input structures were defaulted.
+        message: What was defaulted and to what, without trailing punctuation.
+    """
+    logger.warning(
+        "%s (%d structure(s)). This may affect the results if not correct.",
+        message,
+        num_structures,
+    )
+
+
 def set_system_none_charges_to_zero(
     systems: ChemicalSystems,
 ) -> ChemicalSystems:
     """Set the charge of a system to zero if it is None."""
+    defaulted = 0
     for system in systems:
         if system.charge is None:
             system.charge = 0
+            defaulted += 1
+    if defaulted:
+        warn_defaulted_global(
+            defaulted, "Input system has no total charge assigned, so it was set to 0"
+        )
+    return systems
+
+
+def set_system_none_spin_multiplicity_to_one(
+    systems: ChemicalSystems,
+) -> ChemicalSystems:
+    """Set the spin multiplicity of a system to one if it is None."""
+    defaulted = 0
+    for system in systems:
+        if system.spin_multiplicity is None:
+            system.spin_multiplicity = 1
+            defaulted += 1
+    if defaulted:
+        warn_defaulted_global(
+            defaulted,
+            "Input system has no spin multiplicity assigned, so it was set to 1 "
+            "(a closed-shell singlet)",
+        )
     return systems
 
 

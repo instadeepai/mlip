@@ -129,10 +129,8 @@ def create_high_precision_force_field(force_field: ForceField) -> ForceField:
             update={"add_atomic_energies": False, "deterministic_scatter_ops": True}
         )
 
-    model_class = type(force_field.predictor.mlip_network)
-    new_mlip_network = model_class(
-        config=new_config,
-        dataset_info=force_field.dataset_info,
+    new_mlip_network = dataclasses.replace(
+        force_field.predictor.mlip_network, config=new_config
     )
 
     new_predictor = dataclasses.replace(

@@ -26,7 +26,10 @@ from jax import Array
 
 from mlip.models.force_field import ForceField
 from mlip.simulation.fep.enums import EpisodeStatus, FEPStage
-from mlip.simulation.fep.models.alchemical_forcefield import AlchemicalForceField
+from mlip.simulation.fep.models.alchemical_forcefield import (
+    AlchemicalForceField,
+    uses_long_range_electrostatics,
+)
 from mlip.simulation.fep.models.alchemical_models import to_alchemical_mlip_network
 from mlip.simulation.fep.sampler.alchemical_jaxmd_engine import (
     AlchemicalJaxMDSimulationEngine,
@@ -82,14 +85,15 @@ class FEPSimulationSampler:
                 directory to remote storage after each checkpoint save.
 
         Raises:
-            NotImplementedError: If the input force field was trained with
-                `use_coulomb_term=True`, which is not supported for FEP simulations.
+            NotImplementedError: If the input force field contributes a long-range
+                electrostatic energy, which is not supported for FEP simulations.
         """
-        mlip_config = force_field.predictor.mlip_network.config
-        if getattr(mlip_config, "use_coulomb_term", False):
+        mlip_network = force_field.predictor.mlip_network
+        if uses_long_range_electrostatics(mlip_network.config, mlip_network):
             raise NotImplementedError(
-                "FEP simulations cannot be run using a force field with "
-                "`use_coulomb_term=True`. Please use a different force field."
+                "FEP simulations cannot be run using a force field with long-range "
+                "electrostatics (a Coulomb term or a polar tail). Please use a "
+                "different force field."
             )
 
         self._config = config

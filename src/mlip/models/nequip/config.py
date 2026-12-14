@@ -55,11 +55,6 @@ class NequipConfig(MLIPNetworkConfig):
         num_species: Deprecated, no longer has any effect. The number of species is
                      always inferred from the dataset info. Setting this to a value
                      other than `None` (default) will raise a deprecation warning.
-        predict_partial_charges: Whether the model will be trained to predict charges.
-        use_coulomb_term: Whether to use the Coulomb term in the model for long
-                          range interactions. Default is False.
-        use_total_charge_embedding: Whether to use the total charge embedding. Default
-                                    is False.
         embed_activation: Activation function for the embedding block. Default is
                         "silu".
         use_residual_connection: Whether to add the species-linear residual connection
@@ -71,6 +66,12 @@ class NequipConfig(MLIPNetworkConfig):
         deterministic_scatter_ops: Whether to use deterministic scatter operations in
             the forward pass, ensuring deterministic energy outputs. Setting to
             `True` makes prediction slower. Default is `False`.
+        predict_partial_charges: Whether the model predicts per-node partial charges
+            (forced True when `use_coulomb_term` is set).
+        use_coulomb_term: Whether to use the Coulomb term in the model for long
+                          range interactions. Default is False.
+        use_total_charge_embedding: Whether to use the total charge embedding. Default
+                                    is False.
     """
 
     num_layers: PositiveInt = 2
@@ -84,9 +85,6 @@ class NequipConfig(MLIPNetworkConfig):
     num_readout_heads: PositiveInt = 1
     avg_num_neighbors: float | None = None
     num_species: PositiveInt | None = None
-    predict_partial_charges: bool = False
-    use_coulomb_term: bool = False
-    use_total_charge_embedding: bool = False
     embed_activation: Activation = Activation.SILU
     use_residual_connection: bool = True
     gate_nonlinearities: dict[str, Activation] = {
@@ -94,6 +92,9 @@ class NequipConfig(MLIPNetworkConfig):
         "o": Activation.TANH,
     }
     deterministic_scatter_ops: bool = False
+    predict_partial_charges: bool = False
+    use_coulomb_term: bool = False
+    use_total_charge_embedding: bool = False
 
     @model_validator(mode="after")
     def _validate_target_irreps(self) -> Self:

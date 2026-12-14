@@ -1,5 +1,51 @@
 # Changelog
 
+## Release 0.2.6
+
+- Adding the `Polar` long-range electrostatics network following MACE-POLAR-1. See the
+  new electrostatics tutorial notebook.
+- Adding support for external point charges to the `Polar` tail, allowing energy
+  computation within non-uniform applied external electrostatic fields.
+  External fields are not compatible with periodic structures and stress prediction,
+  see `ForceField.check_external_charges_compatible`.
+- Adding optional `external_charge_forces` labels (reference forces acting on the
+  external charges) to `ChemicalSystem` and `Graph`, read by the HDF5, extxyz and ASE
+  atoms readers (not yet used by any loss).
+- Adding a `multipole_origin` option (`"barycenter"`, the default, or
+  `"center_of_mass"`) to `GraphDatasetBuilderConfig`, stored in `DatasetInfo`, about
+  which dipole moments are computed. Dipole moments predicted from a `Polar` tail
+  include its atomic dipoles.
+- Adding a `set_none_spin_multiplicity_to_one` option to dataset building, batched
+  inference, and simulations, and changing the default of `set_none_charges_to_zero` in
+  `GraphDatasetBuilderConfig` to `True`, so that missing total charges and spin
+  multiplicities are defaulted with a warning.
+- Adding `SequentialMLIPNetwork` to chain several networks, e.g., a backbone followed by
+  a `Polar` tail, via `ForceField.from_mlip_network([backbone, polar_tail])`.
+- Adding a `latent_projection` option to `MLIPNetworkConfig`, which projects a
+  network's final node features to the given irreps, needed by `SequentialMLIPNetwork`
+  to ensure the chained outputs and inputs have compatible shapes.
+- Allowing `load_model_from_zip` to take an ordered list of model types, to load a
+  chained model.
+- Removing `mlip.models.charge_utils`. `compute_long_range_interactions` is replaced by
+  `mlip.models.electrostatics.electrostatic_utils.compute_coulomb_long_range_interactions`,
+  and `correct_partial_charge_feature` is superseded by
+  `mlip.models.electrostatics.charge_equilibration.ChargeEquilibrationBlock`.
+- Renaming `resolve_atoms_charge_for_model` to `resolve_charge_and_spin_multiplicity`,
+  without an alias. It takes a new required `set_none_spin_multiplicity_to_one`
+  argument and resolves the charge and spin multiplicity for every model.
+- Fixing the autofilled `max_n_edge_long_range`, which was sized for twice the
+  long-range edge capacity that `GraphDataset` allocates, so that the structures with
+  the most long-range edges were discarded. Merging datasets in multi-dataset mode also
+  passed each dataset's batch capacity as the per-graph `max_n_edge_long_range`,
+  multiplying the long-range edge capacity by the batch size.
+- Speeding up the Coulomb energy head on large structures on GPU by summing the
+  long-range energies per node before per graph.
+- Storing long-range edges in an interleaved order
+  (`mlip.graph.edge_ordering.interleaved_edge_permutation`) in
+  `Graph.from_chemical_system`, `Graph.sort_edges` and JAX-MD simulations, which speeds
+  up the force computation on GPU. Code that reads long-range edges directly will see a
+  different order. Short-range edges keep the sender ordering.
+
 ## Release 0.2.5
 
 - Updating the `O3MessagePassingBlock` used by MACE and NequIP to use
@@ -26,6 +72,8 @@
 - Adding a `terminate_on_nan` option to `TrainingLoopConfig` that stops training as soon
   as an epoch's mean loss or gradient norm becomes NaN/Inf.
 - Upgrading `e3j` dependency to minimum version of 0.1.1.
+- Fixing `create_device_mesh` for recent JAX versions by passing the mesh shape to
+  `jax.make_mesh` positionally.
 
 ## Release 0.2.4
 

@@ -26,6 +26,9 @@ PROPERTY_NAMES = [
     "charge",
     "dipole_moment",
     "spin_multiplicity",
+    "external_charges",
+    "external_charge_positions",
+    "external_charge_forces",
 ]
 DEFAULT_PARTIAL_CHARGE_PROPERTY = "partial_charges"
 DEFAULT_PROPERTY_KEY_MAPPING = {

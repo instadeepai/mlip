@@ -111,6 +111,7 @@ def run_evaluation(
     io_handler: TrainingIOHandler,
     is_test_set: bool = False,
     subset_name: str | None = None,
+    check_batch: Callable[[Graph], None] | None = None,
 ) -> float:
     """Runs a model evaluation on a given dataset.
 
@@ -124,12 +125,16 @@ def run_evaluation(
                      not during a training run. By default, this is false.
         subset_name: Subset name for that dataset. If given, then the metric names
                      will be prefixed by it.
+        check_batch: Optional check applied to each batch before it is evaluated,
+                     raising if the batch cannot be. Default is None.
 
     Returns:
         The mean loss.
     """
     metrics = []
     for batch in eval_dataset:
+        if check_batch is not None:
+            check_batch(batch)
         _metrics = evaluation_step(params, batch, epoch_number)
         metrics.append(_metrics)
 

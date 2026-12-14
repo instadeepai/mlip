@@ -56,6 +56,11 @@ In this case, the simulation will be stopped early, and the
 simulation state will be logged before exiting. For the ASE backend, the simulation
 stops immediately, for JAX-MD, after the current episode.
 
+**On total charge and spin multiplicity:** Charge-aware models and the
+:ref:`polar tail <long_range_electrostatics>` require every simulated structure to
+carry a total charge and a spin multiplicity, see
+:ref:`below <charge_and_spin_simulations>` for how to provide them.
+
 Simulations with JAX-MD
 -----------------------
 
@@ -358,3 +363,51 @@ usage below.
 Note that the NEB method assumes the endpoints are already relaxed local
 minima. If they are not, run an energy minimization on each first as described
 in the :ref:`ASE section <simulations_ase_user_guide>` above.
+
+.. _charge_and_spin_simulations:
+
+Total charge and spin multiplicity
+----------------------------------
+
+The simulated system is expected to carry a total charge and a spin multiplicity, which
+charge-aware models and the :ref:`polar tail <long_range_electrostatics>` consume.
+There are three ways to provide them to the JAX-MD and ASE engines:
+
+1. On the structure, via `atoms.info["charge"]` and `atoms.info["spin_multiplicity"]`.
+   This is the most explicit option and the right choice if structures differ in
+   batched simulations.
+2. Through an
+   :py:class:`InferenceContext <mlip.models.inference_context.InferenceContext>` with a
+   fixed `charge` and `spin_multiplicity`, attached to the force field via
+   :py:meth:`ForceField.replace_inference_context <mlip.models.force_field.ForceField.replace_inference_context>`.
+   Structures do not need to carry the values that the context supplies.
+3. Through the defaulting flags `set_none_charge_to_zero` and
+   `set_none_spin_multiplicity_to_one` of the
+   :py:class:`SimulationConfig <mlip.simulation.configs.simulation_config.SimulationConfig>`
+   (both `True` by default), which treat a structure without these values as a neutral
+   closed-shell singlet. If the structure has partial charges in
+   `atoms.info["partial_charges"]` but no total charge, the total charge is set to
+   their rounded sum instead. The resolved values are written back into the
+   `atoms.info` of the structures passed to the engine.
+
+The defaulting is reported once per engine with a warning on the `mlip` logger, which
+can be silenced, along with the library's other warnings, via
+`logging.getLogger("mlip").setLevel(logging.ERROR)`. With a flag set to
+`False`, a missing value is left unset instead, so a model that does not use it
+simulates as before, and a model that does raises an error.
+
+External point charges (see :ref:`external point charges <external_charges_inputs>`)
+are read from `atoms.info["external_charges"]` and
+`atoms.info["external_charge_positions"]`. With the ASE engine they may change between
+steps, including their number: the calculator pads them to a capacity
+(`edge_capacity_multiplier` times the count of the initial structure, or of the first
+structure carrying external charges if the initial one has none, grown when exceeded),
+so the model is not recompiled every time the count changes. With JAX-MD they are fixed
+for the whole simulation, and the structure must not have a cell: JAX-MD simulates any
+cell as a periodic box, which external charges do not support.
+
+Reference forces on the external charges in `atoms.info["external_charge_forces"]` are
+a training label: a simulation neither uses nor updates them, and warns when the
+starting structure carries them. The ASE calculator still checks them against the
+initial external charges, so a structure whose charges changed without its forces is
+refused; update or remove the key.

@@ -15,18 +15,26 @@
 from unittest.mock import MagicMock
 
 import jax.numpy as jnp
-import pytest
 
+from mlip.models.config import MLIPNetworkConfig
+from mlip.models.force_field import ForceField
+from mlip.models.mace.config import MaceConfig
 from mlip.models.predictors.energy_heads import (
     coulomb_energy_computation_head,
     standard_energy_computation_head,
 )
+
+# The Coulomb electrostatic energy-head test lives in
+# tests/models/electrostatics/test_electrostatic_energy_heads.py (it relies on the
+# electrostatics fixtures scoped to that folder). This file keeps the general
+# standard-head test and the get_energy_head dispatch tests.
 
 
 def test_standard_energy_computation_head():
     """Test that the standard head sums per-node energies."""
     graph = MagicMock()
     graph.nodes.features = {"energy": jnp.array([1.0, 2.0, 4.0])}
+    graph.globals.features = {}
     graph.n_node = jnp.array([2, 1])
 
     result = standard_energy_computation_head(graph)
@@ -35,33 +43,24 @@ def test_standard_energy_computation_head():
     assert jnp.allclose(result, jnp.array([3.0, 4.0]))
 
 
-@pytest.mark.parametrize(
-    "node_energies,partial_charges,distance,expected",
-    [
-        ([0.0, 0.0], [1.0, -1.0], 4.0, -3.5936859),
-        ([-1.0, -2.0], [1.0, -1.0], 4.0, -6.5936859),
-        ([0.0, 0.0], [1.0, -1.0], 6.0, -2.399941),
-        ([0.0, 0.0], [2.0, -1.0], 4.0, -7.1873717),
-    ],
-)
-def test_coulomb_energy_computation_head(
-    node_energies, partial_charges, distance, expected
-):
+def test_standard_head_adds_electrostatic_energy_global():
+    """A per-graph `electrostatic_energy` global is added on top of node energies."""
     graph = MagicMock()
-    graph.nodes.features = {
-        "energy": jnp.array(node_energies),
-        "partial_charges": jnp.array(partial_charges),
-    }
-    graph.n_node = jnp.array([2])
-    graph.senders_long_range = jnp.array([0, 1])
-    graph.receivers_long_range = jnp.array([1, 0])
-    graph.n_edge_long_range = jnp.array([2])
-    graph.edges_long_range.features = {}
-    graph.long_range_edge_vectors.return_value = jnp.array([
-        [distance, 0.0, 0.0],
-        [-distance, 0.0, 0.0],
-    ])
+    graph.nodes.features = {"energy": jnp.array([1.0, 2.0, 4.0])}
+    graph.globals.features = {"electrostatic_energy": jnp.array([10.0, 20.0])}
+    graph.n_node = jnp.array([2, 1])
 
-    result = coulomb_energy_computation_head(graph)
-    assert result.shape == (1,)
-    assert jnp.allclose(result, jnp.array([expected]), atol=1e-6)
+    result = standard_energy_computation_head(graph)
+
+    assert jnp.allclose(result, jnp.array([13.0, 24.0]))
+
+
+def test_default_config_uses_standard_head():
+    cfg = MLIPNetworkConfig()
+    assert ForceField.get_energy_head(cfg, None) is standard_energy_computation_head
+
+
+def test_coulomb_term_uses_coulomb_head():
+    # use_coulomb_term is a per-model config attribute, so use a concrete config.
+    cfg = MaceConfig(use_coulomb_term=True)
+    assert ForceField.get_energy_head(cfg, None) is coulomb_energy_computation_head

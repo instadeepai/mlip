@@ -265,12 +265,12 @@ or MBAR
 (`Shirts, M. R., & Chodera, J. D. JCP 2006, <https://doi.org/10.1063/1.2978177>`_).
 
 The
-:py:class:`FEPSimulationSampler <mlip.fep.sampler.fep_jaxmd_sampler.FEPSimulationSampler>`
+:py:class:`FEPSimulationSampler <mlip.simulation.fep.sampler.fep_jaxmd_sampler.FEPSimulationSampler>`
 orchestrates one JAX-MD simulation engine per lambda window, dispatches them
 in parallel across local devices (and across hosts in multi-host TPU
 deployments), and optionally performs Hamiltonian Replica Exchange (HREX)
 between adjacent windows. It is configured via
-:py:class:`FEPSimulationSamplerConfig <mlip.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`,
+:py:class:`FEPSimulationSamplerConfig <mlip.simulation.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`,
 which embeds a standard
 :py:class:`JaxMDSimulationConfig <mlip.simulation.configs.jax_md_config.JaxMDSimulationConfig>`
 describing the MD settings shared by every window.
@@ -279,7 +279,12 @@ Note that, unlike the :ref:`batched simulations <batched_simulations>`
 described in :ref:`simulation section <simulations>`, each lambda window runs a
 single (non-batched) system; the parallelism here is across lambda windows rather
 than across independent systems in one batch. Also note that Hessian predictions
-are not supported when running FEP simulations.
+are not supported when running FEP simulations. Furthermore, FEP does not support
+force fields with :ref:`long-range electrostatics <long_range_electrostatics>`, as the
+alchemical scaling of a long-range energy term is not yet defined:
+:py:class:`FEPSimulationSampler <mlip.simulation.fep.sampler.FEPSimulationSampler>`
+raises a `NotImplementedError` for a model with a Coulomb term
+(`use_coulomb_term=True`) or a polar tail.
 
 For a worked end-to-end example, we refer to our
 `FEP tutorial notebook <https://github.com/instadeepai/mlip/blob/main/tutorials/fep_tutorial.ipynb>`_.
@@ -365,7 +370,7 @@ For cases where the edges of the MLIP graph are partially on, it is necessary
 to compute the "alchemical potential" using a pretrained MLIP model. There are
 two ways to compute the alchemical energy/forces from a trained MLIP, controlled
 by `use_alchemical_mlip` on
-:py:class:`FEPSimulationSamplerConfig <mlip.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`:
+:py:class:`FEPSimulationSamplerConfig <mlip.simulation.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`:
 
 * **Native alchemical MLIP** (`use_alchemical_mlip=True`, default): the edge weight
   is applied directly inside the model's message-passing equations to compute
@@ -405,19 +410,19 @@ environment. Two variants are available, both parameterized per-element via
 
    * - Config class
      - Description
-   * - :py:class:`SoftcoreLennardJonesPotential <mlip.fep.models.repulsive_potentials.SoftcoreLennardJonesPotential>`
+   * - :py:class:`SoftcoreLennardJonesPotential <mlip.simulation.fep.models.repulsive_potentials.SoftcoreLennardJonesPotential>`
      - Softcore Lennard-Jones potential (default).
-   * - :py:class:`SoftcoreWCAPotential <mlip.fep.models.repulsive_potentials.SoftcoreWCAPotential>`
+   * - :py:class:`SoftcoreWCAPotential <mlip.simulation.fep.models.repulsive_potentials.SoftcoreWCAPotential>`
      - Softcore Weeks–Chandler–Andersen potential (default): a repulsion-only
        equivalent of the softcore Lennard-Jones potential; shifted and truncated to
        remove the attractive region.
 
 Pass an instance via the `repulsive_potential` attribute of
-:py:class:`FEPSimulationSamplerConfig <mlip.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`:
+:py:class:`FEPSimulationSamplerConfig <mlip.simulation.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`:
 
 .. code-block:: python
 
-    from mlip.fep.models import SoftcoreWCAPotential
+    from mlip.simulation.fep.models import SoftcoreWCAPotential
 
     sampler_config = FEPSimulationSampler.Config(
         repulsive_potential=SoftcoreWCAPotential(),
@@ -446,7 +451,7 @@ Checkpointing
 ~~~~~~~~~~~~~
 
 Setting `checkpoint_dir` on
-:py:class:`FEPSimulationSamplerConfig <mlip.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`
+:py:class:`FEPSimulationSamplerConfig <mlip.simulation.fep.sampler.fep_sampler_config.FEPSimulationSamplerConfig>`
 saves a checkpoint (per-lambda simulation state, replica exchange PRNG key,
 and completed episode count) to that local directory every
 `checkpoint_interval_episodes` episodes.
@@ -491,10 +496,10 @@ Simulation state and logging
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 As with the standard engines, loggers can be attached to a
-:py:class:`FEPSimulationSampler <mlip.fep.sampler.fep_jaxmd_sampler.FEPSimulationSampler>`
+:py:class:`FEPSimulationSampler <mlip.simulation.fep.sampler.fep_jaxmd_sampler.FEPSimulationSampler>`
 via `attach_logger`. Unlike the single-engine case, the logging function must
 take two arguments: the
-:py:class:`FEPSimulationState <mlip.fep.sampler.states.FEPSimulationState>`,
+:py:class:`FEPSimulationState <mlip.simulation.fep.sampler.states.FEPSimulationState>`,
 and an integer index identifying which lambda window it belongs to (or `None`
 if it is the shared global state, which only carries `replica_exchange_log`).
 
@@ -504,7 +509,7 @@ limit the logging frequency:
 
 .. code-block:: python
 
-    from mlip.fep.sampler.states import FEPSimulationState
+    from mlip.simulation.fep.sampler.states import FEPSimulationState
 
     def make_logger():
         episode_counts: dict[int | None, int] = {}
@@ -520,7 +525,7 @@ limit the logging frequency:
 
     sampler.attach_logger(make_logger())
 
-:py:class:`FEPSimulationState <mlip.fep.sampler.states.FEPSimulationState>` extends
+:py:class:`FEPSimulationState <mlip.simulation.fep.sampler.states.FEPSimulationState>` extends
 :py:class:`SimulationState <mlip.simulation.state.SimulationState>` with:
 
 .. list-table::

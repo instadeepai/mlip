@@ -15,11 +15,11 @@
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from pydantic import BaseModel
 
 from mlip.data import ChemicalSystem
 from mlip.data.helpers.dynamically_batch import dynamically_batch
 from mlip.graph import Graph
+from mlip.models.config import MLIPNetworkConfig
 from mlip.models.force_field import ForceField
 from mlip.models.inference_context import InferenceContext
 from mlip.models.predictors.conservative_predictor import ConservativePredictor
@@ -31,9 +31,9 @@ from mlip.typing import Prediction
 from mlip.typing.properties import Properties
 
 
-class MockModelConfig(BaseModel):
-    use_coulomb_term: bool = False
+class MockModelConfig(MLIPNetworkConfig):
     predict_partial_charges: bool = False
+    use_coulomb_term: bool = False
 
 
 @pytest.fixture
@@ -65,9 +65,7 @@ def test_from_mlip_network(force_field):
 
 def test_get_energy_head():
 
-    coulomb_config = MockModelConfig(
-        use_coulomb_term=True, predict_partial_charges=True
-    )
+    coulomb_config = MockModelConfig(use_coulomb_term=True)
     # Coulomb-trained model returns the Coulomb head regardless of whether the
     # user surfaces partial_charges in the Prediction object.
     assert (
@@ -79,9 +77,7 @@ def test_get_energy_head():
         is coulomb_energy_computation_head
     )
 
-    standard_config = MockModelConfig(
-        use_coulomb_term=False, predict_partial_charges=False
-    )
+    standard_config = MockModelConfig()
     assert (
         ForceField.get_energy_head(standard_config, Properties())
         is standard_energy_computation_head

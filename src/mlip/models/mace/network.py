@@ -25,10 +25,11 @@ from mlip.graph import Graph
 from mlip.models.blocks import (
     AtomicEnergiesBlock,
     ChargeIndexAssignmentBlock,
+    LatentProjectionBlock,
     MaskPaddedNodeOutputsBlock,
     SpeciesAssignmentBlock,
 )
-from mlip.models.charge_utils import correct_partial_charge_feature
+from mlip.models.electrostatics.charge_equilibration import ChargeEquilibrationBlock
 from mlip.models.mace.blocks import MaceEmbeddingBlock
 from mlip.models.mace.config import MaceConfig
 from mlip.models.mace.layer import MaceLayer
@@ -84,6 +85,7 @@ class Mace(MLIPNetwork):
         return num_charges
 
     def setup(self):
+
         self.species_assignment_block = SpeciesAssignmentBlock(self.dataset_info)
         if self.config.use_total_charge_embedding:
             self.charge_idx_assignment_block = ChargeIndexAssignmentBlock(
@@ -91,6 +93,7 @@ class Mace(MLIPNetwork):
             )
         self.embedding_block = self._get_embedding_block()
         self.layers = [self._get_layer(i) for i in range(self.config.num_layers)]
+
         self.atomic_energies_block = AtomicEnergiesBlock(
             dataset_info=self.dataset_info,
             skip_atomic_energies_addition=not self.config.add_atomic_energies,
@@ -100,6 +103,24 @@ class Mace(MLIPNetwork):
             self.partial_charge_mask_block = MaskPaddedNodeOutputsBlock(
                 feature_names=("partial_charges",)
             )
+            self.charge_equilibration_block = ChargeEquilibrationBlock()
+
+        # Canonicalizes the final latent for downstream networks; `None` when
+        # `latent_projection` is unset, which disables the projection below.
+        # MACE stacks its per-layer latents, hence the num_layers factor.
+        num_l, num_c = self.config.num_layers, self.config.num_channels
+        node_irreps = e3nn.Irreps.spherical_harmonics(self.config.node_symmetry)
+        self.latent_projection = (
+            LatentProjectionBlock(
+                source_irreps=num_l * num_c * node_irreps,
+                target_irreps=self.config.latent_projection,
+                layout="E3NN",
+                kernel_init="FAN_IN",
+                rescale_gradients=True,
+            )
+            if self.config.latent_projection is not None
+            else None
+        )
 
     def _get_embedding_block(self) -> MaceEmbeddingBlock:
         """Return the initial node and edge embedding block."""
@@ -165,27 +186,42 @@ class Mace(MLIPNetwork):
             deterministic_scatter_ops=cfg.deterministic_scatter_ops,
             use_gaunt_tp_message_passing=cfg.use_gaunt_tp_message_passing,
             symmetric_contraction_backend=cfg.symmetric_contraction_backend,
+            use_polar_tail=self.config.latent_projection is not None,
         )
 
     def __call__(self, graph: Graph) -> Graph:
 
         node_outputs = []
+        per_layer_latents = []
 
         graph = self.species_assignment_block(graph)
         if self.config.use_total_charge_embedding:
             graph = self.charge_idx_assignment_block(graph)
         graph = self.embedding_block(graph)
 
+        keep_latents = self.latent_projection is not None
         for i in range(self.config.num_layers):
             graph = self.layers[i](graph)
             node_outputs.append(graph.nodes.features["outputs"])
+            # Only the polar path keeps the full per-layer node irreps; otherwise the
+            # last layer's latent is 0e-only and heterogeneous with earlier layers,
+            # so stacking would fail (and the stacked latent is unused downstream).
+            if keep_latents:
+                per_layer_latents.append(graph.nodes.features["latent"])
 
-        # stack per-layer outputs → [num_nodes, num_layers, num_heads, Nx0e]
-        node_outputs = e3nn.stack(node_outputs, axis=1)
+        # Sum per-layer outputs: [num_nodes, num_heads, Nx0e]
+        node_outputs = e3nn.stack(node_outputs, axis=0)
+        node_outputs = jnp.sum(node_outputs.array, axis=0)
 
-        # Sum over layers to get [num_nodes, num_heads, Nx0e]
-        node_outputs = jnp.sum(node_outputs.array, axis=1)
-        graph = graph.update_node_features(outputs=node_outputs)
+        node_features = {"outputs": node_outputs}
+        if keep_latents:
+            # Stack per-layer latents into their direct sum for the projection:
+            # the layer axis is inserted after the node axis (axis 1) and folded
+            # into the multiplicity, keeping nodes on axis 0.
+            node_features["latent"] = e3nn.stack(per_layer_latents, axis=1).axis_to_mul(
+                1
+            )
+        graph = graph.update_node_features(**node_features)
 
         graph = select_head(graph)
         graph = graph.update_node_features(
@@ -198,14 +234,13 @@ class Mace(MLIPNetwork):
                 partial_charges=graph.nodes.features["outputs"][..., 1]
             )
             graph = self.partial_charge_mask_block(graph)
-            # We store the total charge from the non-corrected partial charges for
-            # the total charge term of the loss during training.
-            graph = graph.update_global_features(
-                non_corrected_charge=graph.aggregate_per_graph(
-                    graph.nodes.features["partial_charges"]
-                )
-            )
-            graph = correct_partial_charge_feature(graph)
+            graph = self.charge_equilibration_block(graph)
+
+        # Canonicalize the final latent features: MACE stacks per-layer latents
+        # and projects their direct sum (see above). Runs last, so overwriting
+        # `latent` clobbers nothing downstream.
+        if self.latent_projection is not None:
+            graph = self.latent_projection(graph)
 
         # Add atomic energies, then mask padded nodes (matches esen, nequip, visnet)
         graph = self.atomic_energies_block(graph)

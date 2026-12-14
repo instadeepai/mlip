@@ -148,3 +148,73 @@ def test_hdf5_reader_with_charge_and_spin_multiplicity(tmp_path):
     assert isinstance(system, ChemicalSystem)
     assert system.charge == -1
     assert system.spin_multiplicity == 2
+
+
+def test_hdf5_reader_with_external_charges(tmp_path):
+    filepath = tmp_path / "external.hdf5"
+    with h5py.File(filepath, "w") as h5file:
+        group = h5file.create_group("structure_0")
+        group.create_dataset("elements", data=np.array([1, 8]))
+        group.create_dataset(
+            "positions",
+            data=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]]),
+        )
+        group.create_dataset("forces", data=np.zeros((2, 3)))
+        group.attrs["energy"] = -1.5
+        group.create_dataset("external_charges", data=np.array([0.4, -0.8]))
+        group.create_dataset(
+            "external_charge_positions",
+            data=np.array([[0.0, 0.0, 6.0], [4.0, 0.0, 0.0]]),
+        )
+        group.create_dataset(
+            "external_charge_forces",
+            data=np.array([[0.1, 0.0, 0.0], [0.0, -0.2, 0.0]]),
+        )
+
+    systems = Hdf5Reader(filepaths=filepath).load()
+
+    np.testing.assert_allclose(systems[0].external_charges, [0.4, -0.8])
+    np.testing.assert_allclose(
+        systems[0].external_charge_positions, [[0.0, 0.0, 6.0], [4.0, 0.0, 0.0]]
+    )
+    np.testing.assert_allclose(
+        systems[0].external_charge_forces, [[0.1, 0.0, 0.0], [0.0, -0.2, 0.0]]
+    )
+
+
+def test_hdf5_reader_reads_mm_layout_through_mapping(
+    tmp_path, write_mm_layout_hdf5, mm_layout_mapping
+):
+    """mlmm's `mm_charges` / `mm_coords` become external charges via the mapping.
+
+    The layout's other datasets are ignored, and it stores no total charge.
+    """
+    filepath = write_mm_layout_hdf5(tmp_path / "mm.hdf5", [[0.4, -0.8, 0.4], [1.0]])
+
+    systems = Hdf5Reader(
+        filepaths=filepath, property_name_mapping=mm_layout_mapping
+    ).load()
+
+    assert [s.external_charges.shape for s in systems] == [(3,), (1,)]
+    assert [s.external_charge_positions.shape for s in systems] == [(3, 3), (1, 3)]
+    np.testing.assert_allclose(systems[0].external_charges, [0.4, -0.8, 0.4])
+    np.testing.assert_allclose(systems[1].external_charges, [1.0])
+    assert all(s.charge is None for s in systems)
+
+
+def test_hdf5_reader_reports_external_charges_without_positions(tmp_path):
+    """Charges without positions get the `ChemicalSystem` validation error, not
+    a bare h5py `KeyError` for the missing dataset."""
+    filepath = tmp_path / "charges_only.hdf5"
+    with h5py.File(filepath, "w") as h5file:
+        group = h5file.create_group("structure_0")
+        group.create_dataset("elements", data=np.array([1, 8]))
+        group.create_dataset(
+            "positions", data=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
+        )
+        group.create_dataset("forces", data=np.zeros((2, 3)))
+        group.attrs["energy"] = -1.5
+        group.create_dataset("external_charges", data=np.array([0.4]))
+
+    with pytest.raises(ValueError, match="given together"):
+        Hdf5Reader(filepaths=filepath).load()

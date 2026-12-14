@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Callable
 
 import e3j
+import e3nn_jax as e3nn
 import flax.linen as nn
+import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -36,13 +38,19 @@ from mlip.graph import Graph, GraphEdges, GraphGlobals, GraphNodes
 from mlip.graph.edge_ordering import DEFAULT_EDGE_ORDERING
 from mlip.models import Mace, Nequip, Visnet
 from mlip.models.blocks import SpeciesAssignmentBlock
-from mlip.models.charge_utils import correct_partial_charge_feature
 from mlip.models.config import MLIPNetworkConfig
+from mlip.models.electrostatics.charge_equilibration import ChargeEquilibrationBlock
+from mlip.models.electrostatics.configs import PolarConfig
+from mlip.models.electrostatics.polar import Polar
 from mlip.models.esen.config import EsenConfig
 from mlip.models.esen.network import Esen
 from mlip.models.force_field import ForceField
 from mlip.models.inference_context import InferenceContext
 from mlip.models.mlip_network import MLIPNetwork
+from mlip.models.sequential_mlip_network import (
+    SequentialMLIPNetwork,
+    SequentialMLIPNetworkConfig,
+)
 from mlip.typing.properties import Properties
 
 GRAPH_CUTOFF_ANGSTROM = 3.0
@@ -101,6 +109,26 @@ def _make_customizable_graph(n_nodes: int, n_edges: int) -> Graph:
 def make_customizable_graph():
     """Fixture that returns a factory function for creating minimal Graphs."""
     return _make_customizable_graph
+
+
+def _assert_diagonal_order(senders, receivers, num_nodes: int) -> None:
+    """All-pairs edges of one graph are in interleaved ("diagonal") order.
+
+    Offset group `k` lists senders `0..n-1` and receivers `(i + k) mod n`, so
+    neighbouring edges never share a sender or a receiver.
+    """
+    atoms = np.arange(num_nodes)
+    senders = np.asarray(senders).reshape(num_nodes - 1, num_nodes)
+    receivers = np.asarray(receivers).reshape(num_nodes - 1, num_nodes)
+    for k in range(1, num_nodes):
+        np.testing.assert_array_equal(senders[k - 1], atoms)
+        np.testing.assert_array_equal(receivers[k - 1], (atoms + k) % num_nodes)
+
+
+@pytest.fixture
+def assert_diagonal_order():
+    """Fixture that returns the check for interleaved long-range edge order."""
+    return _assert_diagonal_order
 
 
 @pytest.fixture(scope="session")
@@ -340,7 +368,7 @@ def partial_charges_mace_force_field(mace_config, dataset_info):
 @pytest.fixture(scope="session")
 def lri_mace_force_field(mace_config, dataset_info):
     lri_config = mace_config.model_copy(
-        update={"predict_partial_charges": True, "use_coulomb_term": True}
+        update={"use_coulomb_term": True, "predict_partial_charges": True}
     )
     lri_dataset_info = dataset_info.model_copy(
         update={"long_range_cutoff_angstrom": 5.0}
@@ -354,6 +382,112 @@ def lri_mace_force_field(mace_config, dataset_info):
     return ForceField(
         mace_ff.predictor,
         mace_ff.params,
+    )
+
+
+@pytest.fixture(scope="session")
+def polar_num_channels():
+    """Native canonical-latent channel width `C` for a backbone.
+
+    MACE/ViSNet expose ``num_channels``, eSEN uses ``sphere_channels``, and
+    NequIP's ``{C}x0e + {C}x1o`` latent is capped by the (non-accumulating) ``1o``
+    multiplicity of its ``target_irreps`` (the scalar channels accumulate over
+    layers, so ``1o`` is the binding count).
+    """
+
+    def _factory(backbone_type, backbone_config) -> int:
+        name = backbone_type.__name__
+        if name in ("Mace", "Visnet"):
+            return backbone_config.num_channels
+        if name == "Esen":
+            return backbone_config.sphere_channels
+        if name == "Nequip":
+            return e3nn.Irreps(backbone_config.target_irreps).count(e3nn.Irrep("1o"))
+        raise ValueError(f"Cannot derive polar num_channels for backbone {name!r}")
+
+    return _factory
+
+
+@pytest.fixture(scope="session")
+def make_polar_config():
+    """Standard polar step config used across the electrostatics tests."""
+
+    def _factory(num_channels: int, **overrides) -> PolarConfig:
+        return PolarConfig(**{
+            "num_channels": num_channels,
+            "source_gto_widths": [1.5],
+            "field_gto_widths": [1.5, 3.0],
+            "field_feature_norms": [20.0, 20.0, 0.5, 0.5],
+            **overrides,
+        })
+
+    return _factory
+
+
+@pytest.fixture(scope="session")
+def build_polar_model(polar_num_channels, make_polar_config):
+    """Assemble a polar model as a `SequentialMLIPNetwork`: backbone -> Polar.
+
+    The backbone projects its final latent to `{C}x0e + {C}x1o` via
+    `latent_projection`, and the `Polar` step consumes that `latent`. `num_channels`
+    (`C`) defaults to each backbone's native width (see `polar_num_channels`).
+    Extra keyword arguments override polar step hyperparameters.
+    """
+
+    def _factory(
+        backbone_type,
+        backbone_config,
+        dataset_info,
+        num_channels: int | None = None,
+        **polar_overrides,
+    ) -> SequentialMLIPNetwork:
+        if num_channels is None:
+            num_channels = polar_num_channels(backbone_type, backbone_config)
+        polar_config = make_polar_config(num_channels=num_channels, **polar_overrides)
+        backbone_config = backbone_config.model_copy(
+            update={"latent_projection": f"{num_channels}x0e + {num_channels}x1o"}
+        )
+        return SequentialMLIPNetwork(
+            config=SequentialMLIPNetworkConfig(
+                subconfig=[backbone_config, polar_config]
+            ),
+            dataset_info=dataset_info,
+            model_types=(backbone_type, Polar),
+        )
+
+    return _factory
+
+
+@pytest.fixture(scope="session")
+def two_atom_lr_graph():
+    """A two-atom H2 graph with long-range edges."""
+
+    def _factory(separation: float = 2.0, long_range_cutoff: float = 10.0) -> Graph:
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [separation, 0.0, 0.0]])
+        return Graph.from_chemical_system(
+            ChemicalSystem.from_ase_atoms(atoms),
+            graph_cutoff_angstrom=3.0,
+            long_range_cutoff_angstrom=long_range_cutoff,
+        )
+
+    return _factory
+
+
+@pytest.fixture(scope="session")
+def polar_force_field(mace_config, dataset_info, build_polar_model):
+    """A small chained `[Mace, Polar]` force field with long-range edges enabled.
+
+    One MACE layer and one field-update cycle keep compilation cheap for the tests
+    that only need some chained model, so share it rather than building another.
+    """
+    lr_dataset_info = dataset_info.model_copy(
+        update={"long_range_cutoff_angstrom": 5.0}
+    )
+    backbone_config = mace_config.model_copy(update={"num_layers": 1})
+    return ForceField.from_mlip_network(
+        build_polar_model(Mace, backbone_config, lr_dataset_info, num_layers=1),
+        Properties(energy=True, forces=True),
+        seed=0,
     )
 
 
@@ -406,7 +540,7 @@ def partial_charges_visnet_force_field(visnet_config, dataset_info):
 @pytest.fixture(scope="session")
 def lri_visnet_force_field(visnet_config, dataset_info):
     lri_config = visnet_config.model_copy(
-        update={"predict_partial_charges": True, "use_coulomb_term": True}
+        update={"use_coulomb_term": True, "predict_partial_charges": True}
     )
     lri_dataset_info = dataset_info.model_copy(
         update={"long_range_cutoff_angstrom": 5.0}
@@ -493,7 +627,7 @@ def partial_charges_nequip_force_field(nequip_config, dataset_info):
 @pytest.fixture(scope="session")
 def lri_nequip_force_field(nequip_config, dataset_info):
     lri_config = nequip_config.model_copy(
-        update={"predict_partial_charges": True, "use_coulomb_term": True}
+        update={"use_coulomb_term": True, "predict_partial_charges": True}
     )
     lri_dataset_info = dataset_info.model_copy(
         update={"long_range_cutoff_angstrom": 5.0}
@@ -541,7 +675,7 @@ def partial_charges_esen_force_field(esen_config, dataset_info):
 @pytest.fixture(scope="session")
 def lri_esen_force_field(esen_config, dataset_info):
     lri_config = esen_config.model_copy(
-        update={"predict_partial_charges": True, "use_coulomb_term": True}
+        update={"use_coulomb_term": True, "predict_partial_charges": True}
     )
     lri_dataset_info = dataset_info.model_copy(
         update={"long_range_cutoff_angstrom": 5.0}
@@ -629,7 +763,6 @@ class QuadraticMLIP(MLIPNetwork):
     class Config(MLIPNetworkConfig):
         stiffness: list[float]
         length: list[float]
-        use_coulomb_term: bool = False
         predict_partial_charges: bool = False
         use_total_charge_embedding: bool = False
 
@@ -679,7 +812,7 @@ class QuadraticMLIP(MLIPNetwork):
                     graph.nodes.features["partial_charges"]
                 )
             )
-            graph = correct_partial_charge_feature(graph)
+            graph = ChargeEquilibrationBlock()(graph)
         return graph
 
     def _compute_node_energies(self, vectors, species, senders, receivers):
@@ -792,3 +925,47 @@ def pad_graph() -> Callable[[Graph, int, int, int], Graph]:
         )
 
     return pad
+
+
+@pytest.fixture(scope="session")
+def mm_layout_mapping() -> dict[str, str]:
+    """Reader mapping from the mlmm-enzymology HDF5 layout to external charges."""
+    return {"external_charges": "mm_charges", "external_charge_positions": "mm_coords"}
+
+
+@pytest.fixture
+def write_mm_layout_hdf5(setup_system):
+    """Write structures in the mlmm-enzymology training layout (PR #185).
+
+    Each structure is the DMSO molecule of `setup_system` with its own MM
+    environment: `mm_charges` [M] and `mm_coords` [M, 3] datasets, plus the
+    datasets mlip does not read (`mm_forces`, `dipole_moment_vector`,
+    `quadrupole_moment`, `pbc`) and no `charge` attribute, as in that layout.
+    The MM atoms sit on a 6 Angstrom shell around the molecule.
+    """
+    atoms = setup_system[0]
+
+    def _write(filepath, mm_charges_per_structure):
+        rng = np.random.default_rng(0)
+        centre = atoms.positions.mean(axis=0)
+        with h5py.File(filepath, "w") as h5file:
+            for index, mm_charges in enumerate(mm_charges_per_structure):
+                num_mm = len(mm_charges)
+                directions = rng.normal(size=(num_mm, 3))
+                directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+                group = h5file.create_group(f"structure_{index}")
+                group.create_dataset("elements", data=atoms.numbers)
+                group.create_dataset("positions", data=atoms.positions)
+                group.create_dataset("forces", data=np.zeros((len(atoms), 3)))
+                group.attrs["energy"] = -1.0
+                group.create_dataset(
+                    "mm_charges", data=np.asarray(mm_charges, dtype=float)
+                )
+                group.create_dataset("mm_coords", data=centre + 6.0 * directions)
+                group.create_dataset("mm_forces", data=np.zeros((num_mm, 3)))
+                group.create_dataset("dipole_moment_vector", data=np.zeros(3))
+                group.create_dataset("quadrupole_moment", data=np.zeros((3, 3)))
+                group.create_dataset("pbc", data=np.zeros(3, dtype=np.float32))
+        return filepath
+
+    return _write

@@ -46,11 +46,17 @@ class ASEAtomsReader:
         """
         Converts a single list[ase.Atoms] to a list of `ChemicalSystems`.
         """
-        chemical_systems = [
-            ChemicalSystem.from_ase_atoms(
-                atoms, property_name_mapping=self.property_name_mapping
-            )
-            for atoms in self._atoms_list[: self._num_to_load]
-        ]
+        chemical_systems = []
+        for index, atoms in enumerate(self._atoms_list[: self._num_to_load]):
+            try:
+                chemical_systems.append(
+                    ChemicalSystem.from_ase_atoms(
+                        atoms, property_name_mapping=self.property_name_mapping
+                    )
+                )
+            except ValueError as error:
+                raise ValueError(
+                    f"Invalid structure at index {index}: {error}"
+                ) from error
 
         return chemical_systems

@@ -15,6 +15,7 @@
 import dataclasses
 from copy import deepcopy
 
+import numpy as np
 import pytest
 
 import mlip.graph.batching_helpers as batching_helpers
@@ -22,6 +23,7 @@ from mlip.data.graph_dataset_builder import GraphDataset
 from mlip.data.helpers.data_prefetching import ParallelGraphDataset
 from mlip.graph.batching_helpers import (
     batch_graphs,
+    pad_external_charges,
     pad_with_graphs,
 )
 from mlip.graph.graph import GraphGlobals
@@ -86,6 +88,9 @@ def test_global_pad_factories_covers_all_data_fields():
         "dataset_idx",  # set in multi-dataset mode only
         "sample_hessian_rows",  # set by Hessian batching logic
         "is_dummy_for_init",  # internal init graph marker
+        "external_charges",  # zero-padded to a common count by pad_external_charges
+        "external_charge_positions",  # idem
+        "external_charge_forces",  # idem
         "features",  # dict, handled separately
     }
     all_field_names = {f.name for f in dataclasses.fields(GraphGlobals)}
@@ -108,3 +113,154 @@ def test_error_is_raised_if_mask_computed_on_stacked_graph(setup_system):
             get_graph_padding_mask(stacked_batch)
         with pytest.raises(ValueError):
             get_node_padding_mask(stacked_batch)
+
+
+def _with_external(graph, charges, positions):
+    return graph.replace_globals(
+        external_charges=np.asarray([charges], dtype=float),
+        external_charge_positions=np.asarray([positions], dtype=float).reshape(
+            1, -1, 3
+        ),
+    )
+
+
+def test_pad_external_charges_noop_without_external(make_customizable_graph):
+    graphs = [make_customizable_graph(3, 4), make_customizable_graph(2, 2)]
+    assert pad_external_charges(graphs) is graphs
+
+
+def test_pad_external_charges_common_count(make_customizable_graph):
+    g_two = _with_external(
+        make_customizable_graph(3, 4), [1.0, -1.0], [[0, 0, 5], [0, 0, -5]]
+    )
+    g_one = _with_external(make_customizable_graph(2, 2), [0.5], [[3, 0, 0]])
+    g_none = make_customizable_graph(2, 2)
+
+    padded = pad_external_charges([g_two, g_one, g_none])
+
+    for g in padded:
+        assert g.globals.external_charges.shape == (1, 2)
+        assert g.globals.external_charge_positions.shape == (1, 2, 3)
+    np.testing.assert_allclose(padded[1].globals.external_charges, [[0.5, 0.0]])
+    np.testing.assert_allclose(padded[2].globals.external_charges, [[0.0, 0.0]])
+
+    batched = batch_graphs(padded)
+    assert batched.globals.external_charges.shape == (3, 2)
+    padded_batch = pad_with_graphs(
+        batched, n_node=int(batched.n_node.sum()) + 1, n_edge=20, n_graph=5
+    )
+    assert padded_batch.globals.external_charges.shape == (5, 2)
+    np.testing.assert_allclose(padded_batch.globals.external_charges[3:], 0.0)
+
+
+def test_pad_external_charges_pads_forces(make_customizable_graph):
+    """Forces are zero-padded with the charges, and zero-filled for graphs whose
+    external charges carry no forces, so all graphs batch together."""
+    g_two = _with_external(
+        make_customizable_graph(3, 4), [1.0, -1.0], [[0, 0, 5], [0, 0, -5]]
+    )
+    g_two = g_two.replace_globals(
+        external_charge_forces=np.asarray([[[0.1, 0, 0], [0, 0.2, 0]]])
+    )
+    g_one = _with_external(make_customizable_graph(2, 2), [0.5], [[3, 0, 0]])
+    g_one = g_one.replace_globals(external_charge_forces=np.asarray([[[0.1, 0, 0]]]))
+    padded = pad_external_charges([g_two, g_one])
+
+    for g in padded:
+        assert g.globals.external_charge_forces.shape == (1, 2, 3)
+    np.testing.assert_allclose(
+        padded[0].globals.external_charge_forces, [[[0.1, 0, 0], [0, 0.2, 0]]]
+    )
+    np.testing.assert_allclose(
+        padded[1].globals.external_charge_forces, [[[0.1, 0, 0], [0, 0, 0]]]
+    )
+    assert batch_graphs(padded).globals.external_charge_forces.shape == (2, 2, 3)
+
+
+def test_pad_external_charges_fills_missing_forces_with_nan(
+    make_customizable_graph, caplog
+):
+    """Graphs lacking external charge forces get NaN forces on their own charges
+    (the sentinel losses mask) and zeros on the padding, with a warning."""
+    g_with_forces = _with_external(
+        make_customizable_graph(3, 4), [1.0, -1.0], [[0, 0, 5], [0, 0, -5]]
+    ).replace_globals(external_charge_forces=np.asarray([[[0.1, 0, 0], [0, 0.2, 0]]]))
+    g_without_forces = _with_external(make_customizable_graph(2, 2), [0.5], [[3, 0, 0]])
+    g_without_charges = make_customizable_graph(2, 2)
+
+    with caplog.at_level("WARNING", logger="mlip"):
+        padded = pad_external_charges([
+            g_with_forces,
+            g_without_forces,
+            g_without_charges,
+        ])
+
+    assert "2 of 3 graphs carry no external_charge_forces" in caplog.text
+    np.testing.assert_allclose(
+        padded[1].globals.external_charge_forces, [[[np.nan] * 3, [0, 0, 0]]]
+    )
+    np.testing.assert_allclose(
+        padded[2].globals.external_charge_forces, np.zeros((1, 2, 3))
+    )
+    assert [g.globals.features["num_charges"].item() for g in padded] == [2, 1, 0]
+    assert batch_graphs(padded).globals.external_charge_forces.shape == (3, 2, 3)
+
+
+def test_pad_external_charges_twice_keeps_the_real_counts(make_customizable_graph):
+    """Padding already padded graphs, as merging datasets does, keeps the count of
+    real charges rather than recording the padded one."""
+    g_two = _with_external(
+        make_customizable_graph(3, 4), [1.0, -1.0], [[0, 0, 5], [0, 0, -5]]
+    ).replace_globals(external_charge_forces=np.asarray([[[0.1, 0, 0], [0, 0.2, 0]]]))
+    g_one = _with_external(
+        make_customizable_graph(2, 2), [0.5], [[3, 0, 0]]
+    ).replace_globals(external_charge_forces=np.asarray([[[0.1, 0, 0]]]))
+
+    padded = pad_external_charges(pad_external_charges([g_two, g_one]), num_charges=4)
+
+    assert [g.globals.features["num_charges"].item() for g in padded] == [2, 1]
+
+
+def test_pad_external_charges_without_forces(make_customizable_graph):
+    """When no graph carries forces, none are zero-filled, so the batch has no
+    external charge force labels to train on."""
+    g_two = _with_external(
+        make_customizable_graph(3, 4), [1.0, -1.0], [[0, 0, 5], [0, 0, -5]]
+    )
+    g_one = _with_external(make_customizable_graph(2, 2), [0.5], [[3, 0, 0]])
+    g_none = make_customizable_graph(2, 2)
+
+    padded = pad_external_charges([g_two, g_one, g_none])
+
+    for g in padded:
+        assert g.globals.external_charge_forces is None
+    assert batch_graphs(padded).globals.external_charge_forces is None
+
+
+def test_pad_external_charges_to_given_count(make_customizable_graph):
+    g_one = _with_external(make_customizable_graph(2, 2), [0.5], [[3, 0, 0]])
+    g_none = make_customizable_graph(2, 2)
+
+    padded = pad_external_charges([g_one, g_none], num_charges=4)
+
+    for g in padded:
+        assert g.globals.external_charges.shape == (1, 4)
+        assert g.globals.external_charge_positions.shape == (1, 4, 3)
+    np.testing.assert_allclose(padded[0].globals.external_charges, [[0.5, 0, 0, 0]])
+    np.testing.assert_allclose(padded[1].globals.external_charges, 0.0)
+
+
+def test_pad_external_charges_given_count_without_charges(make_customizable_graph):
+    """A target count pads even when no graph carries external charges."""
+    padded = pad_external_charges([make_customizable_graph(2, 2)], num_charges=2)
+
+    assert padded[0].globals.external_charges.shape == (1, 2)
+
+
+def test_pad_external_charges_refuses_to_truncate(make_customizable_graph):
+    g_two = _with_external(
+        make_customizable_graph(3, 4), [1.0, -1.0], [[0, 0, 5], [0, 0, -5]]
+    )
+
+    with pytest.raises(ValueError, match="num_charges"):
+        pad_external_charges([g_two], num_charges=1)

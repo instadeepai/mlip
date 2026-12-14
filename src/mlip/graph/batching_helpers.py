@@ -28,6 +28,7 @@
 """Implementations in this file adapted from `jraph.utils`."""
 
 import dataclasses
+import logging
 from collections.abc import Callable
 
 import jax
@@ -36,6 +37,8 @@ import numpy as np
 
 from mlip.graph.edge_ordering import EdgeOrdering
 from mlip.graph.graph import Graph, GraphEdges
+
+logger = logging.getLogger("mlip")
 
 
 def batch_graphs(graphs: list[Graph], jittable: bool = False) -> Graph:
@@ -231,6 +234,117 @@ def pad_with_graphs(
         ordering=graph.ordering,
     )
     return batch_graphs([graph, padding_graph])
+
+
+def count_graphs_with_external_charge_forces(graphs: list[Graph]) -> int:
+    """Return how many of `graphs` carry `external_charge_forces`."""
+    # `getattr`: graphs with non-`GraphGlobals` globals carry no external charges.
+    return sum(
+        getattr(g.globals, "external_charge_forces", None) is not None for g in graphs
+    )
+
+
+def warn_about_missing_external_charge_forces(
+    num_with_forces: int, num_graphs: int
+) -> None:
+    """Warn how many graphs carry no `external_charge_forces` when some do, since
+    padding gives those NaN forces."""
+    if 0 < num_with_forces < num_graphs:
+        logger.warning(
+            "%d of %d graphs carry no external_charge_forces; their external "
+            "charges get NaN forces.",
+            num_graphs - num_with_forces,
+            num_graphs,
+        )
+
+
+def pad_external_charges(
+    graphs: list[Graph],
+    num_charges: int | None = None,
+    has_forces: bool | None = None,
+) -> list[Graph]:
+    """Pad the external point charges of every graph to a common count.
+
+    External charges live in the per-graph globals `external_charges` `[1, M]`
+    and `external_charge_positions` `[1, M, 3]`, and batching concatenates
+    globals, so every graph of a dataset must share `M`. Shorter or missing sets
+    are filled with zero charges at the origin, which contribute nothing to the
+    applied potential. The optional `external_charge_forces` `[1, M, 3]` are
+    zero-padded alongside; when any graph carries them, graphs lacking them get
+    NaN forces on their charges, the sentinel loss functions mask, and a warning
+    says how many.
+
+    Args:
+        graphs: Unbatched graphs, some of which may carry external charges.
+        num_charges: The count to pad to. If `None` (default), pad to the largest
+            count among `graphs`. If given, every graph is padded to it, including
+            graphs without external charges, so a caller can keep shapes fixed
+            across calls (e.g. a capacity in a simulation).
+        has_forces: Whether the graphs get `external_charge_forces` (and
+            `num_charges`). If `None` (default), they do when any graph of `graphs`
+            carries forces, and a warning counts those that do not. A caller that
+            pads a dataset a few graphs at a time decides it across the dataset and
+            passes it, so every graph gets the same fields; no warning is then
+            given, the caller having given its own.
+
+    Returns:
+        The graphs with a common external-charge count, or the input list
+        unchanged when no graph carries external charges and `num_charges` is
+        `None`.
+
+    Raises:
+        ValueError: If a graph carries more than `num_charges` external charges.
+    """
+    # `getattr`: graphs with non-`GraphGlobals` globals carry no external charges.
+    counts = [
+        charges.shape[-1]
+        for g in graphs
+        if (charges := getattr(g.globals, "external_charges", None)) is not None
+    ]
+    if num_charges is None:
+        if not counts:
+            return graphs
+        num_charges = max(counts)
+    elif counts and max(counts) > num_charges:
+        raise ValueError(
+            f"A graph carries {max(counts)} external charges, more than "
+            f"num_charges={num_charges}."
+        )
+
+    if has_forces is None:
+        num_with_forces = count_graphs_with_external_charge_forces(graphs)
+        warn_about_missing_external_charge_forces(num_with_forces, len(graphs))
+        has_forces = num_with_forces > 0
+
+    def _pad(graph: Graph) -> Graph:
+        charges = graph.globals.external_charges
+        positions = graph.globals.external_charge_positions
+        forces = graph.globals.external_charge_forces
+        if charges is None:
+            charges = np.zeros((1, 0))
+            positions = np.zeros((1, 0, 3))
+        if forces is None and has_forces:
+            forces = np.full(positions.shape, np.nan)
+        pad = num_charges - charges.shape[-1]
+        pad_vectors = ((0, 0), (0, pad), (0, 0))
+
+        if has_forces and "num_charges" not in graph.globals.features:
+            # num_charges used to mask out padding positions
+            # in case of computing an external forces loss. Padded graphs (e.g.
+            # merged datasets) keep theirs: their charges include padding.
+            graph = graph.update_global_features(
+                num_charges=np.asarray([charges.shape[-1]])
+            )
+
+        return graph.replace_globals(
+            external_charges=np.pad(charges, ((0, 0), (0, pad))),
+            external_charge_positions=np.pad(positions, pad_vectors),
+            external_charge_forces=None
+            if not has_forces
+            else np.pad(forces, pad_vectors),
+        )
+
+    return [_pad(g) for g in graphs]
 
 
 # Fill factories for optional Graph fields that need a uniform pytree structure

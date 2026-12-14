@@ -58,6 +58,11 @@ implementations:
 * `eSEN <https://arxiv.org/abs/2502.12147>`_
   (class: :py:class:`Esen <mlip.models.esen.network.Esen>`).
 
+In addition, it provides a backbone-agnostic long-range electrostatics network,
+:py:class:`Polar <mlip.models.electrostatics.polar.Polar>`, which is not used on its own
+but chained after one of the four architectures above (see
+:ref:`below <long_range_electrostatics>`).
+
 These networks can be created from their configuration
 (:py:class:`MaceConfig <mlip.models.mace.config.MaceConfig>`,
 :py:class:`NequipConfig <mlip.models.nequip.config.NequipConfig>`,
@@ -181,6 +186,12 @@ stored in the common XYZ file format:
     chem_system = ChemicalSystem.from_ase_atoms(molecule)
     graph = Graph.from_chemical_system(chem_system, graph_cutoff_angstrom=5.0)
 
+For a model with long-range electrostatics (a Coulomb term or a polar tail), also pass
+`long_range_cutoff_angstrom` (e.g., `force_field.long_range_cutoff_distance`) to build
+the long-range edges. Graphs created this way, and by the dataset builder, have their
+edges ordered by sender, as MACE and NequIP require; a graph assembled by hand must be
+reordered with :py:meth:`Graph.sort_edges <mlip.graph.Graph.sort_edges>` first.
+
 .. _load_zip_model:
 
 Load a model from a zip archive
@@ -201,6 +212,18 @@ The required properties can also be passed to
 :py:func:`load_model_from_zip <mlip.models.model_io.load_model_from_zip>` as
 a :py:class:`Properties <mlip.typing.properties.Properties>` dataclass. Note that
 by default, the required properties are only energy and forces.
+
+The zip archive stores the config of each network but not its class. Hence, for a
+:ref:`chained model <long_range_electrostatics>` (e.g., a backbone with a polar tail),
+pass the ordered list of network classes instead of a single class:
+
+.. code-block:: python
+
+    from mlip.models import Mace
+    from mlip.models.electrostatics import Polar
+    from mlip.models.model_io import load_model_from_zip
+
+    force_field = load_model_from_zip([Mace, Polar], "path/to/model.zip")
 
 If the model needs graph-level metadata during inference, pass an
 :py:class:`InferenceContext <mlip.models.inference_context.InferenceContext>` while
@@ -255,6 +278,126 @@ In the final line of the example above, it is assumed that the
 :py:class:`InferenceContext <mlip.models.inference_context.InferenceContext>` is
 `None`.
 
+.. _long_range_electrostatics:
+
+Charges and long-range electrostatics
+-------------------------------------
+
+A short-range MLIP truncates every interaction at its graph cutoff. To account for
+charged systems and long-range electrostatics, *mlip* offers total charge conditioning,
+partial charge predictions, and two alternative long-range energy terms. See the
+`electrostatics tutorial notebook <https://github.com/instadeepai/mlip/blob/main/tutorials/electrostatics_tutorial.ipynb>`_
+for an end-to-end example.
+
+**Charge conditioning and partial charges:** Every backbone config (e.g.,
+:py:class:`MaceConfig <mlip.models.mace.config.MaceConfig>`) exposes the fields
+`use_total_charge_embedding`, which embeds the total charge of each graph
+(`graph.globals.charge`) alongside the atomic species, and `predict_partial_charges`,
+which adds a per-atom charge readout. The predicted charges are equilibrated
+such that they sum to the total charge of each graph.
+
+**Long-range edges:** Both long-range terms below operate on a second, wider neighbor
+list, which only exists if `long_range_cutoff_angstrom` is set on the
+:py:class:`GraphDatasetBuilderConfig <mlip.data.configs.GraphDatasetBuilderConfig>`
+(see :ref:`data processing <data_processing>`). Note that this is a larger real-space
+cutoff, not an Ewald summation. The cutoff is stored in the
+:py:class:`DatasetInfo <mlip.data.dataset_info.DatasetInfo>`, so it travels with the
+model into inference and simulations.
+
+The two long-range terms are alternatives and cannot be combined. Both are built on
+the single `partial_charges` node feature, so a chain in which more than one network
+produces partial charges is rejected:
+
+* **Coulomb term:** setting `use_coulomb_term=True` on the backbone config adds a
+  PhysNet-inspired screened Coulomb pair sum of the predicted partial charges over the
+  long-range edges. It implies `predict_partial_charges=True`.
+
+* **Polar tail:** the
+  :py:class:`Polar <mlip.models.electrostatics.polar.Polar>` network, following
+  `MACE-POLAR-1 <https://arxiv.org/abs/2602.19411>`_, predicts per-atom (optionally
+  spin-resolved) monopoles and dipoles from the backbone's features. It equilibrates
+  them against the total charge and spin with learned Fukui weights, refines them over
+  `num_layers` field-update cycles, and adds their Hartree energy (plus an optional
+  learned non-local correction) to the total energy. It is configured via
+  :py:class:`PolarConfig <mlip.models.electrostatics.configs.PolarConfig>`. It is the
+  chain's only source of partial charges, so the backbone must not set
+  `predict_partial_charges` or `use_coulomb_term`.
+
+The polar tail is a separate
+:py:class:`MLIPNetwork <mlip.models.mlip_network.MLIPNetwork>` evaluated after the
+backbone. Passing a list of networks to
+:py:meth:`ForceField.from_mlip_network <mlip.models.force_field.ForceField.from_mlip_network>`
+chains them into a
+:py:class:`SequentialMLIPNetwork <mlip.models.sequential_mlip_network.SequentialMLIPNetwork>`,
+which evaluates them in order and passes the graph from one to the next. The tail's only
+input is the backbone's `latent` node feature, so every network but the last in a chain
+must set `latent_projection` on its config to the irreps the next one expects. For the
+polar tail, this is `"{C}x0e + {C}x1o"` with `C` being its `num_channels`:
+
+.. code-block:: python
+
+    from mlip.models import ForceField, Mace
+    from mlip.models.electrostatics import Polar
+
+    dataset_info = _get_from_data_processing()  # placeholder, with long-range cutoff
+
+    num_channels = 128  # width of the latent consumed by the tail
+
+    backbone = Mace(
+        Mace.Config(
+            use_total_charge_embedding=True,
+            latent_projection=f"{num_channels}x0e + {num_channels}x1o",
+        ),
+        dataset_info,
+    )
+    polar_tail = Polar(
+        Polar.Config(
+            num_channels=num_channels,
+            source_gto_widths=[1.5],
+            field_gto_widths=[1.5, 3.0],
+        ),
+        dataset_info,
+    )
+
+    force_field = ForceField.from_mlip_network([backbone, polar_tail])
+
+All four backbones (MACE, NequIP, ViSNet, and eSEN) support `latent_projection`, so any
+of them can carry a polar tail. Hyperparameters of a chained model can still be
+modified through
+:py:meth:`ForceField.replace_config <mlip.models.force_field.ForceField.replace_config>`,
+which forwards each update to the networks whose config declares that field. An
+update to a field that several networks declare themselves (such as `num_channels`) is
+rejected as ambiguous. In that case, update the configs in `subconfig` explicitly.
+
+.. note::
+
+    With `resolve_spin=True` (the default), the polar tail reads the spin multiplicity
+    (`graph.globals.spin_multiplicity`) in addition to the total charge. Both must be
+    present on every input graph. See :ref:`here <charge_and_spin_inputs>` for how
+    they are resolved during data processing, inference, and simulations.
+
+**Partial charges and dipole moments:** requiring `partial_charges` in the
+:py:class:`Properties <mlip.typing.properties.Properties>` of a force field outputs the
+charges of whichever network provides them: the backbone's charge readout, or the polar
+tail's monopoles (summed over spin channels). It also sets the predicted dipole moment
+:math:`\boldsymbol\mu = \sum_i q_i (\mathbf r_i - \mathbf R_0) + \sum_i \mathbf p_i`,
+where the atomic dipoles :math:`\mathbf p_i` are only present with a polar tail. The
+origin :math:`\mathbf R_0` is the `multipole_origin` of the
+:py:class:`DatasetInfo <mlip.data.dataset_info.DatasetInfo>` (`"barycenter"` by default,
+or `"center_of_mass"`), set through the
+:py:class:`GraphDatasetBuilderConfig <mlip.data.configs.GraphDatasetBuilderConfig>` to
+match the convention of the reference dipoles. It only matters for charged systems.
+The dipole moment is set as `globals.dipole_moment` on the graph returned by
+:py:meth:`ForceField.calculate() <mlip.models.force_field.ForceField.calculate>`; it is
+not part of the :py:class:`Prediction <mlip.typing.prediction.Prediction>` returned by
+calling the force field.
+
+The partial charge, total charge, and dipole moment losses are all weighted zero by
+default. Training a polar tail against reference partial charges (whose definition,
+e.g. Mulliken or Hirshfeld, need not match its monopoles) is therefore opt-in through
+the partial charge weight. The total charge loss has no effect with a polar tail, which
+equilibrates its monopoles exactly.
+
 .. _predictor_details:
 
 Details on `ForceFieldPredictor`
@@ -305,7 +448,11 @@ The current state of the library contains **two predictor implementations**:
 
 Two energy heads are included in *mlip* currently: the
 **standard energy head** and a **long-range interaction variant** that applies an
-additional Coulomb potential.
+additional Coulomb potential (selected when `use_coulomb_term=True`). The standard
+energy head sums the node energies and adds any per-graph energy that a network
+deposited in the `"electrostatic_energy"` graph global. This is how the Hartree
+energy of the :ref:`polar tail <long_range_electrostatics>` reaches the total energy,
+which is why the polar tail does not need a dedicated energy head.
 
 **Important:** When interacting with our models via the
 :py:class:`ForceField <mlip.models.force_field.ForceField>` class, as is typically

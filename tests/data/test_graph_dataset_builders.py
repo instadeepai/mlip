@@ -436,6 +436,22 @@ class TestCombineDatasetInfosNoneSafety:
             {1: -1.0, 8: -8.0},
         ]
 
+    @pytest.mark.parametrize(
+        "combine",
+        [
+            GraphDatasetBuilder._combine_dataset_infos_in_multi_case,
+            GraphDatasetBuilder._combine_dataset_infos_if_finetuning,
+        ],
+    )
+    def test_merging_rejects_different_multipole_origins(self, combine):
+        base = {"atomic_energies_map": {1: -1.0}, "graph_cutoff_angstrom": 3.0}
+        infos = [
+            DatasetInfo(**base, dataset_name="replay"),
+            DatasetInfo(**base, dataset_name="new", multipole_origin="center_of_mass"),
+        ]
+        with pytest.raises(ValueError, match="same multipole origin"):
+            combine(infos)
+
     def test_multi_case_long_range_cutoff_propagates_max_or_none(self):
         """If any dataset has no long-range cutoff, the merged info must
         disable long-range too (otherwise we'd claim a cutoff that is not
@@ -725,6 +741,28 @@ class TestGraphDatasetBuilderMultiMode:
         datasets = builder.get_datasets(prefetch=False)
 
         assert len(datasets["train"].graphs) == num_a + num_b
+
+    def test_merged_long_range_capacity_is_per_graph(self, builder_config_2A):
+        """The merged dataset takes the per-graph `max_n_edge_long_range` of its
+        parts, not their batch totals, which it would multiply by the batch size
+        again."""
+        builder_config = builder_config_2A.model_copy(
+            update={"long_range_cutoff_angstrom": 5.0, "max_n_edge_long_range": 100}
+        )
+        readers = {
+            name: {
+                "train": ExtxyzReader(
+                    filepaths=SMALL_ASPIRIN_DATASET_PATH.resolve(), num_to_load=2
+                ),
+            }
+            for name in ("ds_a", "ds_b")
+        }
+
+        builder = GraphDatasetBuilder(readers, builder_config, mode="multi")
+        merged = builder.get_datasets(prefetch=False)["train"]
+
+        assert merged.max_n_edge_long_range == 100
+        assert merged.n_edge_long_range == builder_config.batch_size * 100
 
     def test_merged_graph_counts_with_parallel_loader(self):
         """num_reader_workers > 1 produces the same graphs as sequential loading."""
@@ -1029,6 +1067,40 @@ class TestGraphDatasetBuilderValidation:
                 dataset_info=mismatched_info,
             )
 
+    def test_preset_dataset_info_provides_an_unset_multipole_origin(
+        self, builder_config, flat_readers
+    ):
+        """A model trained about the center of mass can be fed data built from a
+        config that leaves the origin at its default, e.g. at inference."""
+        trained_info = DatasetInfo(
+            atomic_energies_map={1: -1.0},
+            graph_cutoff_angstrom=builder_config.graph_cutoff_angstrom,
+            multipole_origin="center_of_mass",
+        )
+        # Raised "inconsistent multipole origins" before the preset provided it.
+        GraphDatasetBuilder(
+            flat_readers,
+            builder_config,
+            mode=BuilderMode.TRAINING,
+            dataset_info=trained_info,
+        )
+
+    def test_preset_dataset_info_rejects_an_explicit_other_multipole_origin(
+        self, builder_config, flat_readers
+    ):
+        trained_info = DatasetInfo(
+            atomic_energies_map={1: -1.0},
+            graph_cutoff_angstrom=builder_config.graph_cutoff_angstrom,
+            multipole_origin="center_of_mass",
+        )
+        with pytest.raises(ValueError, match="inconsistent multipole origins"):
+            GraphDatasetBuilder(
+                flat_readers,
+                builder_config.model_copy(update={"multipole_origin": "barycenter"}),
+                mode=BuilderMode.TRAINING,
+                dataset_info=trained_info,
+            )
+
 
 @pytest.mark.parametrize(
     "batch_size,expected_n_node,expected_n_edge",
@@ -1080,3 +1152,52 @@ def test_prepare_graphs_discards_empty_graphs():
 
     assert len(builder._graphs) == 2
     assert all(graph.n_edge.sum() > 0 for graph in builder._graphs)
+
+
+def test_mm_layout_dataset_batches_external_charges(
+    tmp_path, write_mm_layout_hdf5, mm_layout_mapping
+):
+    """A dataset read from the mlmm layout batches its external charges.
+
+    Structures with different MM counts are padded to the largest count with
+    zero charges, and a missing total charge is defaulted to 0.
+    """
+    mm_charges = [[0.4, -0.8, 0.4], [1.0], [-0.5, 0.5]]
+    filepath = write_mm_layout_hdf5(tmp_path / "mm.hdf5", mm_charges)
+    reader = Hdf5Reader(filepaths=filepath, property_name_mapping=mm_layout_mapping)
+    builder_config = GraphDatasetBuilderConfig(
+        graph_cutoff_angstrom=3.0, batch_size=len(mm_charges)
+    )
+
+    dataset = SingleGraphDatasetBuilder(
+        reader, builder_config, dataset_info=False
+    ).get_dataset(prefetch=False)
+    (batch,) = list(dataset)
+
+    num_graphs = len(mm_charges)
+    assert batch.globals.external_charges.shape[1] == 3
+    np.testing.assert_allclose(
+        batch.globals.external_charges[:num_graphs],
+        [[0.4, -0.8, 0.4], [1.0, 0.0, 0.0], [-0.5, 0.5, 0.0]],
+    )
+    np.testing.assert_allclose(batch.globals.external_charge_positions[1, 1:], 0.0)
+    np.testing.assert_allclose(batch.globals.charge[:num_graphs], 0.0)
+
+
+def test_autofilled_long_range_capacity_fits_the_largest_graph():
+    """The largest graph's long-range edges must fit in a batch: the autofilled
+    `max_n_edge_long_range` is sized for the `batch_size * max_n_edge_long_range`
+    capacity that `GraphDataset` allocates, so no graph is discarded."""
+    h2 = ase.Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.7]])
+    chain = ase.Atoms("H8", positions=[[0.0, 0.0, 0.9 * i] for i in range(8)])
+    reader = ASEAtomsReader(atoms_list=[h2, h2, h2, chain])
+    builder_config = GraphDatasetBuilderConfig(
+        graph_cutoff_angstrom=2.0, long_range_cutoff_angstrom=10.0, batch_size=2
+    )
+
+    dataset = SingleGraphDatasetBuilder(
+        reader, builder_config, dataset_info=False
+    ).get_dataset(prefetch=False)
+
+    assert dataset.number_of_graphs() == 4
+    assert sum(int(batch.graph_mask().sum()) for batch in dataset) == 4

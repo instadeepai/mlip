@@ -23,6 +23,7 @@ import numpy as np
 from ase.units import Ang, J, bar, eV, fs, kB, kcal, kg, m, mol, s
 
 from mlip.graph import EdgeOrdering, Graph
+from mlip.graph.edge_ordering import interleaved_edge_permutation
 from mlip.models.force_field import ForceField
 from mlip.simulation.configs.jax_md_config import JaxMDSimulationConfig
 from mlip.simulation.enums import MDIntegrator, SimulationType
@@ -231,6 +232,40 @@ def _extract_neighbor_indices(
     return senders, receivers
 
 
+def interleave_long_range_neighbor_indices(
+    senders: jax.Array | list[jax.Array],
+    receivers: jax.Array | list[jax.Array],
+    positions: jax.Array | list[jax.Array],
+) -> tuple[jax.Array | list[jax.Array], jax.Array | list[jax.Array]]:
+    """Puts each system's long-range edges in interleaved order.
+
+    JAX-MD returns its neighbour list sorted, which serialises the scatters of the
+    backward pass on GPU. This applies the same order as
+    :meth:`~mlip.graph.Graph.from_chemical_system` (see
+    :func:`~mlip.graph.edge_ordering.interleaved_edge_permutation`), so ASE and
+    JAX-MD simulations evaluate the long-range terms alike. JAX-MD's padding
+    entries (index `num_nodes`) go last. Like `_extract_neighbor_indices`, it maps
+    over a list of systems in batched simulations, before the batching offsets.
+    """
+
+    def _interleave(
+        s: jax.Array, r: jax.Array, pos: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        sigma = interleaved_edge_permutation(
+            s,
+            r,
+            n_node=jnp.array([pos.shape[0]]),
+            n_edge=jnp.array([s.shape[0]]),
+            xp=jnp,
+        )
+        return s[sigma], r[sigma]
+
+    if isinstance(senders, list):
+        pairs = [_interleave(*args) for args in zip(senders, receivers, positions)]
+        return [p[0] for p in pairs], [p[1] for p in pairs]
+    return _interleave(senders, receivers, positions)
+
+
 def _build_batched_offset_indices(
     senders: list[jax.Array],
     receivers: list[jax.Array],
@@ -272,7 +307,9 @@ def update_graph_in_simulation_step(
        system state.
 
     3) When the system state carries a long-range neighbor list, the long-range
-       senders/receivers/n_edge_long_range fields on the graph are updated as well.
+       senders/receivers/n_edge_long_range fields on the graph are updated as well,
+       with the long-range edges in interleaved order (see
+       `interleave_long_range_neighbor_indices`).
 
     Args:
         system_state: The system state during the simulation.
@@ -312,6 +349,11 @@ def update_graph_in_simulation_step(
         )
         senders_long_range, receivers_long_range = _extract_neighbor_indices(
             long_range_neighbors, graph.ordering
+        )
+        senders_long_range, receivers_long_range = (
+            interleave_long_range_neighbor_indices(
+                senders_long_range, receivers_long_range, positions
+            )
         )
     else:
         senders_long_range = None
@@ -391,6 +433,21 @@ def update_graph_in_simulation_step(
     }
     if graph.globals.charge is not None:
         globals_updates["charge"] = _concat(graph.globals.charge, [0.0])
+    if graph.globals.spin_multiplicity is not None:
+        # The dummy graph is a closed-shell singlet, keeping one entry per graph.
+        globals_updates["spin_multiplicity"] = _concat(
+            graph.globals.spin_multiplicity, [1]
+        )
+    if graph.globals.external_charges is not None:
+        # The dummy graph carries zero external charges, one row per graph.
+        external_charges = jnp.asarray(graph.globals.external_charges)
+        external_positions = jnp.asarray(graph.globals.external_charge_positions)
+        globals_updates["external_charges"] = _concat(
+            external_charges, jnp.zeros_like(external_charges)
+        )
+        globals_updates["external_charge_positions"] = _concat(
+            external_positions, jnp.zeros_like(external_positions)
+        )
 
     replace_kwargs = dict(
         senders=new_senders,

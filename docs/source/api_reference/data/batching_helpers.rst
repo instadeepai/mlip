@@ -9,4 +9,6 @@ Batching helpers
 
 .. autofunction:: pad_with_graphs
 
+.. autofunction:: pad_external_charges
+
 .. autofunction:: homogenize_graph_fields

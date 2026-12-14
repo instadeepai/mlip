@@ -60,7 +60,11 @@ class SimulationConfig(pydantic.BaseModel):
             (and long-range edges, when present) by to obtain the edge capacity
             including padding. Defaults to 1.25.
         set_none_charge_to_zero: Whether to set a missing total charge on the
-            simulated system to zero. Default is `True`.
+            simulated system to zero. If `False`, it is left unset, and a model
+            that consumes it raises an error. Default is `True`.
+        set_none_spin_multiplicity_to_one: Whether to set a missing spin
+            multiplicity on the simulated system to one. If `False`, it is left
+            unset, and a model that consumes it raises an error. Default is `True`.
         random_seed: Random seed to use throughout the simulation.
         independent_seeds_batched: When `True`, in batched simulations,  assign
             each sub-simulation an independent random key (derived by splitting the
@@ -75,6 +79,7 @@ class SimulationConfig(pydantic.BaseModel):
     box: PositiveFloat | ThreeDimensionalListWithPositiveFloats | None = None
     edge_capacity_multiplier: FloatLargerThanOrEqualToOne = DEFAULT_EDGE_CAPACITY_MULT
     set_none_charge_to_zero: bool = True
+    set_none_spin_multiplicity_to_one: bool = True
     random_seed: int = DEFAULT_SIMULATION_RANDOM_SEED
     independent_seeds_batched: bool = True
 

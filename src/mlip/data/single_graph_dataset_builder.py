@@ -24,6 +24,7 @@ from mlip.data.chemical_systems_readers.chemical_systems_reader import (
 from mlip.data.configs import GraphDatasetBuilderConfig
 from mlip.data.dataset_info import (
     DatasetInfo,
+    apply_preset_multipole_origin,
     check_compatibility_of_ds_info,
     compute_dataset_info_from_graphs,
 )
@@ -41,6 +42,7 @@ from mlip.data.helpers.filtering_utils import (
     filter_systems_by_excluded_total_charges,
     filter_systems_without_partial_charges,
     set_system_none_charges_to_zero,
+    set_system_none_spin_multiplicity_to_one,
 )
 from mlip.data.helpers.type_aliases import (
     GraphPostProcessingFunction,
@@ -100,6 +102,9 @@ class SingleGraphDatasetBuilder:
             )
 
         if isinstance(dataset_info, DatasetInfo):
+            self._builder_config = apply_preset_multipole_origin(
+                builder_config, dataset_info
+            )
             check_compatibility_of_ds_info(self._builder_config, dataset_info)
 
     def _preprocessing_fns_from_config(self) -> list[SystemsPreprocessingFunction]:
@@ -113,6 +118,8 @@ class SingleGraphDatasetBuilder:
         if self._builder_config.set_none_charges_to_zero:
             # Apply this before filtering by charges.
             fns.append(set_system_none_charges_to_zero)
+        if self._builder_config.set_none_spin_multiplicity_to_one:
+            fns.append(set_system_none_spin_multiplicity_to_one)
         if self._builder_config.remove_systems_without_partial_charges:
             fns.append(filter_systems_without_partial_charges)
         if self._builder_config.allowed_atomic_numbers is not None:
@@ -176,6 +183,7 @@ class SingleGraphDatasetBuilder:
                 graph_cutoff_angstrom=self._builder_config.graph_cutoff_angstrom,
                 long_range_cutoff_angstrom=self._builder_config.long_range_cutoff_angstrom,
                 ordering=DEFAULT_EDGE_ORDERING,
+                multipole_origin=self._builder_config.multipole_origin,
             )
             if (
                 self._builder_config.discard_graphs_without_edges
@@ -243,6 +251,7 @@ class SingleGraphDatasetBuilder:
                 long_range_cutoff_angstrom=self._builder_config.long_range_cutoff_angstrom,
                 avg_num_neighbors=self._builder_config.avg_num_neighbors,
                 avg_r_min_angstrom=self._builder_config.avg_r_min_angstrom,
+                multipole_origin=self._builder_config.multipole_origin,
             )
 
         if self._builder_config.use_formation_energies:
@@ -375,20 +384,25 @@ class SingleGraphDatasetBuilder:
     ) -> int:
         """Compute `max_n_edge_long_range`, resizing if the largest graph
         exceeds the batch capacity.
+
+        Unlike `max_n_edge`, `GraphDataset` gives a batch
+        `max_n_edge_long_range * batch_size` long-range edges (no factor 2), so the
+        estimate counts both directions of each edge:
+        `median_neighbors_per_node * max_n_node`.
         """
         median_n_nei_long_range, max_total_edges_long_range = (
             SingleGraphDatasetBuilder._get_median_num_neighbors_and_max_total_edges_long_range(
                 graphs
             )
         )
-        max_n_edge_long_range = median_n_nei_long_range * max_n_node // 2
+        max_n_edge_long_range = median_n_nei_long_range * max_n_node
 
-        if max_n_edge_long_range * batch_size * 2 < max_total_edges_long_range:
+        if max_n_edge_long_range * batch_size < max_total_edges_long_range:
             logger.debug(
                 "Largest long range graph does not fit into batch -> resizing it."
             )
             max_n_edge_long_range = int(
-                np.ceil(max_total_edges_long_range / (2 * batch_size))
+                np.ceil(max_total_edges_long_range / batch_size)
             )
 
         return max_n_edge_long_range

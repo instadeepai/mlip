@@ -27,6 +27,7 @@ from mlip.data.helpers.neighbor_analysis import (
     compute_avg_num_neighbors,
 )
 from mlip.graph import Graph
+from mlip.typing import MultipoleOrigin
 
 logger = logging.getLogger("mlip")
 
@@ -54,7 +55,9 @@ class DatasetInfo(pydantic.BaseModel):
         graph_cutoff_angstrom: Graph cutoff distance in Ångström used to build
             the neighbor lists. Must match across datasets in multi-dataset mode.
         total_charge_set: Set of total charge values supported by the dataset;
-            union across datasets in multi-dataset mode. Defaults to `None`.
+            union across datasets in multi-dataset mode. Defaults to `None`. With
+            the default `set_none_charges_to_zero=True`, data without total
+            charges gives `{0}` rather than `None`.
         long_range_cutoff_angstrom: Long range cutoff distance in Ångström used to
             build the long range neighbor lists. Defaults to `None`, meaning no long
             range graph will be built, preventing any long range interactions
@@ -71,6 +74,12 @@ class DatasetInfo(pydantic.BaseModel):
                                  information is required by the training loop class
                                  to adjust the force field settings accordingly.
                                  Default is `False`.
+        multipole_origin: Reference point about which the multipole moments of
+            the dataset (currently the dipole) are expressed, and so about which
+            the model computes its predicted ones: `"barycenter"` (mean atomic
+            position) or `"center_of_mass"` (e.g. ORCA's default). For the dipole
+            it only matters for charged structures. Must match across datasets in
+            multi-dataset mode. Defaults to `"barycenter"`.
     """
 
     dataset_name: str | list[str] | None = None
@@ -84,6 +93,7 @@ class DatasetInfo(pydantic.BaseModel):
     scaling_mean: float = 0.0
     scaling_stdev: float = 1.0
     atomic_energies_removed: bool = False
+    multipole_origin: MultipoleOrigin = "barycenter"
 
     @property
     def allowed_atomic_numbers(self) -> list[int]:
@@ -174,7 +184,8 @@ class DatasetInfo(pydantic.BaseModel):
             f"Avg R Min (Å): {self.avg_r_min_angstrom}, "
             f"Scaling Mean: {self.scaling_mean}, "
             f"Scaling Stdev: {self.scaling_stdev}, "
-            f"Atomic Energies Removed: {self.atomic_energies_removed}"
+            f"Atomic Energies Removed: {self.atomic_energies_removed}, "
+            f"Multipole Origin: {self.multipole_origin}"
         )
 
 
@@ -184,6 +195,7 @@ def compute_dataset_info_from_graphs(
     avg_num_neighbors: float | None = None,
     avg_r_min_angstrom: float | None = None,
     long_range_cutoff_angstrom: float | None = None,
+    multipole_origin: MultipoleOrigin = "barycenter",
 ) -> DatasetInfo:
     """Computes the dataset info from graphs, typically training set graphs.
 
@@ -198,6 +210,8 @@ def compute_dataset_info_from_graphs(
         long_range_cutoff_angstrom: The long range distance cutoff in Angstrom to
                                     store in the dataset info. If None, long range
                                     interactions are not computed.
+        multipole_origin: The reference point of the dataset's dipole moments to store
+                       in the dataset info.
 
     Returns:
         The dataset info object populated with the computed data.
@@ -240,6 +254,22 @@ def compute_dataset_info_from_graphs(
         scaling_stdev=1.0,
         long_range_cutoff_angstrom=long_range_cutoff_angstrom,
         total_charge_set=total_charge_set,
+        multipole_origin=multipole_origin,
+    )
+
+
+def apply_preset_multipole_origin(
+    builder_config: GraphDatasetBuilderConfig, dataset_info: DatasetInfo
+) -> GraphDatasetBuilderConfig:
+    """Give `builder_config` the preset's multipole origin unless it sets one.
+
+    The origin is part of what the model was trained on, so data built for it (at
+    inference or for fine-tuning) follows the preset `dataset_info` by default.
+    """
+    if "multipole_origin" in builder_config.model_fields_set:
+        return builder_config
+    return builder_config.model_copy(
+        update={"multipole_origin": dataset_info.multipole_origin}
     )
 
 
@@ -263,4 +293,12 @@ def check_compatibility_of_ds_info(
             "the builder config and the preset dataset_info have different "
             "long_range_cutoff_angstrom values. Either create a fresh "
             "dataset_info or fix the config to match the trained model."
+        )
+    if builder_config.multipole_origin != dataset_info.multipole_origin:
+        raise ValueError(
+            "Got inconsistent multipole origins: "
+            f"the builder config uses {builder_config.multipole_origin!r} but the "
+            f"preset dataset_info uses {dataset_info.multipole_origin!r}. Either "
+            "create a fresh dataset_info or fix the config to match the trained "
+            "model."
         )

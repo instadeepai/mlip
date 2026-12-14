@@ -21,10 +21,11 @@ from mlip.graph import Graph
 from mlip.models.blocks import (
     AtomicEnergiesBlock,
     ChargeIndexAssignmentBlock,
+    LatentProjectionBlock,
     MaskPaddedNodeOutputsBlock,
     SpeciesAssignmentBlock,
 )
-from mlip.models.charge_utils import correct_partial_charge_feature
+from mlip.models.electrostatics.charge_equilibration import ChargeEquilibrationBlock
 from mlip.models.esen.blocks import EsenEmbeddingBlock
 from mlip.models.esen.coefficient_mapping import CoefficientMapping
 from mlip.models.esen.config import EsenConfig
@@ -202,6 +203,22 @@ class Esen(MLIPNetwork):
             self.partial_charge_mask_block = MaskPaddedNodeOutputsBlock(
                 feature_names=("partial_charges",)
             )
+            self.charge_equilibration_block = ChargeEquilibrationBlock()
+
+        # Canonicalizes the final latent for downstream networks; `None` when
+        # `latent_projection` is unset, which disables the projection below.
+        self.latent_projection = (
+            LatentProjectionBlock(
+                source_irreps=("0e", "1o"),
+                source_feature_name=("latent_scalars", "latent_vectors"),
+                target_irreps=self.config.latent_projection,
+                layout="E3NN",
+                kernel_init="FAN_IN",
+                rescale_gradients=True,
+            )
+            if self.config.latent_projection is not None
+            else None
+        )
 
     def get_moe_coefficients(self, graph: Graph) -> jax.Array:
         if self.moe_config is None:
@@ -244,8 +261,13 @@ class Esen(MLIPNetwork):
         for esen_layer in self.esen_layers:
             graph = esen_layer(graph)
 
+        # Capture the raw [N, (L+1)^2, C] equivariant latent before the
+        # pre-readout norm below overwrites `latent` with its scalar block. The
+        # latent projection (end of this method) needs these raw features.
+        raw_latent = graph.nodes.features["latent"]
+
         # Pre-readout norm
-        node_feats = self.pre_readout_norm(graph.nodes.features["latent"])
+        node_feats = self.pre_readout_norm(raw_latent)
         graph = graph.update_node_features(latent=node_feats[:, 0, :])
 
         graph = self.readout_block(graph)
@@ -259,18 +281,22 @@ class Esen(MLIPNetwork):
                 partial_charges=graph.nodes.features["outputs"][..., 1]
             )
             graph = self.partial_charge_mask_block(graph)
-            # We store the total charge from the non-corrected partial charges for
-            # the total charge term of the loss during training.
-            graph = graph.update_global_features(
-                non_corrected_charge=graph.aggregate_per_graph(
-                    graph.nodes.features["partial_charges"]
-                )
-            )
-            graph = correct_partial_charge_feature(graph)
+            graph = self.charge_equilibration_block(graph)
 
         graph = self.atomic_energies_block(graph)
 
         graph = self.energy_mask_block(graph)
+
+        # Canonicalize latent features for downstream networks. Split esen's raw
+        # [N, (L+1)^2, C] latent into its scalar (l=0) and vector (l=1) parts,
+        # then project. This runs last so that overwriting `latent` cannot
+        # clobber the post-norm scalars the readout above consumes.
+        if self.latent_projection is not None:
+            graph = graph.update_node_features(
+                latent_scalars=raw_latent[:, 0, :],
+                latent_vectors=raw_latent[:, 1:4, :],
+            )
+            graph = self.latent_projection(graph)
 
         return graph
 

@@ -166,6 +166,13 @@ class PrefetchIterator:
             return self.iterable.number_of_nodes()
         return 0
 
+    def has_nonzero_external_charges(self) -> bool:
+        """Forwards this function call to the underlying iterable if it can, otherwise
+        will return False."""
+        if hasattr(self.iterable, "has_nonzero_external_charges"):
+            return self.iterable.has_nonzero_external_charges()
+        return False
+
 
 def create_prefetch_iterator(iterable, prefetch_count=1, preprocess_fn=None):
     """If prefetch_count > 0, return a PrefetchIterator, otherwise just a map."""
@@ -259,6 +266,10 @@ class ParallelGraphDataset:
             The number of nodes in this dataset.
         """
         return self.graph_dataset.number_of_nodes()
+
+    def has_nonzero_external_charges(self) -> bool:
+        """Whether any graph of the dataset carries nonzero external charges."""
+        return self.graph_dataset.has_nonzero_external_charges()
 
 
 def create_global_arrays(stacked_batch: Graph, mesh: Mesh) -> Graph:

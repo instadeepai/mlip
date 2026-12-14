@@ -13,7 +13,13 @@
 # limitations under the License.
 
 # flake8: noqa: A005
-from mlip.typing.fields import Irreps, NonNegativeInt, PositiveFloat, PositiveInt
+from mlip.typing.fields import (
+    Irreps,
+    MultipoleOrigin,
+    NonNegativeInt,
+    PositiveFloat,
+    PositiveInt,
+)
 from mlip.typing.prediction import Prediction
 from mlip.typing.signatures import (
     LossFunction,

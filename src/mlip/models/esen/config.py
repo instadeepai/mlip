@@ -98,6 +98,10 @@ class EsenConfig(MLIPNetworkConfig):
                       available: "bessel", "gauss", and "expnorm". Default is "gauss".
         num_rbf: Number of radial basis used in edge embedding. Default is
                             set to 32 (512 used in UMA small)
+        basis_width_scalar: Scales the width of the radial basis functions.
+            Default is 2.0.
+        trainable_rbf: Whether to add learnable weights to each of the radial
+            embedding basis functions. Default is `False`.
         cosine_cutoff: Whether to use the cosine cutoff envelope function
                        in the radial embedding block. Defaults to False.
         norm_type: Specifies the type of normalisation used. Three options are
@@ -108,11 +112,6 @@ class EsenConfig(MLIPNetworkConfig):
         num_readout_heads: Number of readout heads. The default is 1.
         moe: Optional MoE configuration. When `None` (default), eSEN
              behaves as a standard model with no expert routing.
-        predict_partial_charges: Whether the model will be trained to predict charges.
-        use_coulomb_term: Whether to use the Coulomb term in the model for long
-                          range interactions. Default is False.
-        use_total_charge_embedding: Whether to use the total charge embedding. Default
-                                   is False.
         embed_activation: Activation function for the embedding block. Default is
                         "silu".
         deterministic_scatter_ops: Whether to use deterministic scatter operations in
@@ -126,6 +125,12 @@ class EsenConfig(MLIPNetworkConfig):
         use_quaternion: Whether to use quaternion for wigner-d computation. This
             provides better gradient stability for edges close to the Y-axis
             Default is `True`.
+        predict_partial_charges: Whether the model predicts per-node partial charges
+            (forced True when `use_coulomb_term` is set).
+        use_coulomb_term: Whether to use the Coulomb term in the model for long
+                          range interactions. Default is False.
+        use_total_charge_embedding: Whether to use the total charge embedding. Default
+                                    is False.
     """
 
     num_species: int | None = None
@@ -145,16 +150,17 @@ class EsenConfig(MLIPNetworkConfig):
     trainable_rbf: bool = False
     num_readout_heads: PositiveInt = 1
     moe: EsenMoEConfig | None = None
-    predict_partial_charges: bool = False
-    use_coulomb_term: bool = False
-    use_total_charge_embedding: bool = False
     embed_activation: Activation = Activation.SILU
     deterministic_scatter_ops: bool = False
     use_remat_edgewise: bool = False
     use_quaternion: bool = True
+    predict_partial_charges: bool = False
+    use_coulomb_term: bool = False
+    use_total_charge_embedding: bool = False
 
     @model_validator(mode="after")
-    def _enforce_partial_charges_for_coulomb_term(self) -> Self:
+    def _enforce_partial_charges_for_coulomb(self) -> Self:
+        """Coulomb mode requires per-node partial charges."""
         if self.use_coulomb_term:
             self.predict_partial_charges = True
         return self

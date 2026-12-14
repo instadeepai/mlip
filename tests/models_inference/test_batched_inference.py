@@ -30,6 +30,7 @@ from mlip.data.graph_dataset import GraphDataset
 from mlip.data.helpers.hessian_utils import single_graph_hessian_from_batch
 from mlip.inference import run_batched_inference
 from mlip.models import ForceField
+from mlip.models.mace.network import Mace
 from mlip.typing.properties import Properties
 
 
@@ -239,6 +240,26 @@ def test_batched_inference_predicts_partial_charges(
         assert np.sum(r.partial_charges) == pytest.approx(total_charge, abs=1e-5)
 
 
+def test_batched_inference_follows_the_model_multipole_origin(
+    setup_system, mace_config, dataset_info
+):
+    """Building the inference data must not refuse a model trained about the
+    center of mass for having a different origin than the config default."""
+    atoms, _ = setup_system
+    com_force_field = ForceField.from_mlip_network(
+        Mace(
+            mace_config.model_copy(update={"predict_partial_charges": True}),
+            dataset_info.model_copy(update={"multipole_origin": "center_of_mass"}),
+        ),
+        Properties(partial_charges=True),
+        seed=0,
+    )
+    result = run_batched_inference(
+        [deepcopy(atoms), deepcopy(atoms)], com_force_field, batch_size=2
+    )
+    assert len(result) == 2
+
+
 def test_batched_inference_with_hessian_predictor(
     setup_system, quadratic_hessian_force_field
 ):
@@ -279,3 +300,112 @@ def test_batched_inference_with_hessian_predictor(
         )
 
         np.testing.assert_allclose(result[i].hessian, expected_hessian, rtol=1e-5)
+
+
+def test_batched_inference_defaults_spin_when_asked(polar_force_field):
+    """`set_none_spin_multiplicity_to_one` has to reach the dataset builder.
+
+    Plain xyz structures carry no spin multiplicity, so without this plumbed
+    through, a spin-resolved model cannot be run over them at all -- the builder
+    leaves `globals.spin_multiplicity` as None and the equilibration raises.
+    """
+    water = ase.Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+
+    results = run_batched_inference(
+        [water, deepcopy(water)],
+        polar_force_field,
+        batch_size=2,
+        set_none_spin_multiplicity_to_one=True,
+    )
+
+    assert len(results) == 2
+    assert all(np.isfinite(result.energy) for result in results)
+
+
+def test_batched_inference_defaults_spin_by_default(polar_force_field):
+    """Lenient by default: every graph is taken to carry a charge and a spin.
+
+    Plain xyz structures carry neither, and a spin-resolved model has to run over
+    them without the caller flipping a knob. Opting out is still possible, and
+    then a structure without a spin is an error rather than a guess.
+    """
+    water = ase.Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+
+    results = run_batched_inference(
+        [water, deepcopy(water)], polar_force_field, batch_size=2
+    )
+
+    assert len(results) == 2
+    assert all(np.isfinite(result.energy) for result in results)
+
+    with pytest.raises(ValueError, match="spin_multiplicity"):
+        run_batched_inference(
+            [water, deepcopy(water)],
+            polar_force_field,
+            batch_size=2,
+            set_none_spin_multiplicity_to_one=False,
+        )
+
+
+def test_batched_inference_spin_unresolved_polar_needs_no_spin(
+    build_polar_model, polar_force_field
+):
+    """A `resolve_spin=False` tail needs only the charge, which defaults to 0."""
+    water = ase.Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+    # Same small chain as the shared fixture, with a spin-unresolved tail.
+    network = build_polar_model(
+        Mace,
+        polar_force_field.config.subconfig[0],
+        polar_force_field.dataset_info,
+        num_layers=1,
+        resolve_spin=False,
+    )
+    force_field = ForceField.from_mlip_network(
+        network, Properties(energy=True, forces=True), seed=0
+    )
+
+    results = run_batched_inference([water, deepcopy(water)], force_field, batch_size=2)
+
+    assert len(results) == 2
+    assert all(np.isfinite(result.energy) for result in results)
+
+
+def test_batched_inference_warns_once_about_defaulted_globals(
+    setup_system, quadratic_force_field, caplog
+):
+    """Inference warns once per call, like the engines, not once per structure."""
+    atoms, _ = setup_system
+    structures = [deepcopy(atoms) for _ in range(3)]
+    for structure in structures:
+        structure.info.pop("charge", None)
+        structure.info.pop("spin_multiplicity", None)
+    caplog.set_level(logging.WARNING)
+
+    run_batched_inference(structures, quadratic_force_field, batch_size=3)
+
+    charge_warnings = [
+        record
+        for record in caplog.records
+        if "no total charge assigned" in record.getMessage()
+    ]
+    assert len(charge_warnings) == 1
+    assert "3 structure(s)" in charge_warnings[0].getMessage()
+
+
+def test_batched_inference_defaulting_warning_can_be_silenced(
+    setup_system, quadratic_force_field, caplog
+):
+    caplog.set_level(logging.ERROR, logger="mlip")
+    atoms, _ = setup_system
+    structures = [deepcopy(atoms)]
+    structures[0].info.pop("charge", None)
+    structures[0].info.pop("spin_multiplicity", None)
+
+    results = run_batched_inference(structures, quadratic_force_field, batch_size=1)
+
+    assert len(results) == 1
+    assert not [
+        record
+        for record in caplog.records
+        if "no total charge assigned" in record.getMessage()
+    ]

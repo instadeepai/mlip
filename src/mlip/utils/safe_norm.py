@@ -15,6 +15,7 @@
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 
 def safe_norm(
@@ -28,3 +29,9 @@ def safe_norm(
 def safe_divide(x: jax.Array, y: jax.Array) -> jax.Array:
     """Divide two arrays but return zero where the denominator is zero."""
     return jnp.where(y == 0.0, 0.0, x / y)
+
+
+def numpy_safe_divide(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """NumPy `safe_divide`: zero where the denominator is zero, without warnings."""
+    out = np.zeros(np.broadcast(x, y).shape, dtype=np.result_type(x, y, float))
+    return np.divide(x, y, out=out, where=y != 0)

@@ -42,6 +42,26 @@ BOX = jnp.array([10.0, 10.0, 10.0])
 VOLUME = box_to_volume(BOX, 3)
 
 
+def test_create_high_precision_force_field_on_a_chained_model(polar_force_field):
+    """A chained model has to survive the rebuild and get the settings routed."""
+    network = polar_force_field.predictor.mlip_network
+
+    high_precision_force_field = create_high_precision_force_field(polar_force_field)
+
+    chained_network = high_precision_force_field.predictor.mlip_network
+    assert chained_network.model_types == network.model_types
+
+    config = chained_network.config
+    assert config.add_atomic_energies is False
+    assert config.subconfig[0].add_atomic_energies is False
+    assert config.subconfig[0].deterministic_scatter_ops is True
+
+    # The guarantee the barostat actually depends on: the predictor picks the
+    # energy head off whichever config it holds, so asserting only that the flag
+    # reached `steps[0]` would pass while the sums stayed non-deterministic.
+    assert high_precision_force_field.predictor.deterministic_scatter_ops is True
+
+
 def test_create_high_precision_force_field(mace_force_field, salt_graph):
     original_config = mace_force_field.predictor.mlip_network.config.model_dump()
 

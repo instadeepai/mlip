@@ -14,7 +14,7 @@
 
 import dataclasses
 import logging
-from typing import Callable
+from collections.abc import Callable, Iterator
 
 import jax
 import jax.numpy as jnp
@@ -25,8 +25,11 @@ from mlip.data.helpers.dynamically_batch import dynamically_batch
 from mlip.data.helpers.exceptions import GraphsDiscardedError
 from mlip.graph import Graph
 from mlip.graph.batching_helpers import (
+    count_graphs_with_external_charge_forces,
     homogenize_graph_fields,
+    pad_external_charges,
     validate_batch_compatible,
+    warn_about_missing_external_charge_forces,
 )
 
 logger = logging.getLogger("mlip")
@@ -109,11 +112,8 @@ class GraphDataset:
                 are batch-compatible and raises a clear error otherwise.
                 Defaults to False.
         """
-        if homogenize:
-            graphs = homogenize_graph_fields(graphs)
-        validate_batch_compatible(graphs, homogenize)
-
         self.graphs = graphs
+        self._has_nonzero_external_charges: bool | None = None
         self.total_num_graphs = len(graphs)
         self.batch_size = batch_size
         self.max_n_node = max_n_node
@@ -171,7 +171,13 @@ class GraphDataset:
                 "Discarded %s graphs due to size constraints.",
                 len(self.graphs) - len(keep_graphs),
             )
-        self.graphs = keep_graphs
+        # After discarding, so a discarded graph does not set the external-charge
+        # count every batch is padded to.
+        graphs = self._init_external_charges(keep_graphs)
+        if homogenize:
+            graphs = homogenize_graph_fields(graphs)
+        validate_batch_compatible(graphs, homogenize)
+        self.graphs = graphs
         self.total_num_graphs = len(self.graphs)
 
         if self.shuffle:
@@ -208,14 +214,7 @@ class GraphDataset:
 
         graphs = graphs[int(self._state.num_graphs_processed) :]
 
-        for batched_graph in dynamically_batch(
-            graphs,
-            n_node=self.n_node,
-            n_edge=self.n_edge,
-            n_graph=self.n_graph,
-            n_edge_long_range=self.n_edge_long_range,
-            skip_last_batch=self._skip_last_batch,
-        ):
+        for batched_graph in self._batch(graphs):
             for f in self._graph_postprocessing:
                 batched_graph = f(batched_graph)  # noqa
             num_graphs_in_batch = batched_graph.graph_mask().sum()
@@ -241,16 +240,72 @@ class GraphDataset:
 
         # Here we call dynamically batch instead of iterating over self.__iter__()
         # to avoid shuffling and state updates.
-        for _ in dynamically_batch(
-            self.graphs.copy(),
+        for _ in self._batch(self.graphs.copy()):
+            self._length += 1
+        return self._length
+
+    def _init_external_charges(self, graphs: list[Graph]) -> list[Graph]:
+        """Record the dataset-wide external-charge count and give every graph the
+        field.
+
+        Batching concatenates the per-graph external charges, so a batch needs a
+        common count `M`. Rather than store every graph padded to the largest `M`
+        of the dataset, which one outlier would inflate for all, each graph keeps
+        its own charges and is padded as its batch is formed (`_batch`). Graphs
+        without external charges get an empty set, so all share the field.
+
+        Whether graphs carry `external_charge_forces` is likewise decided across
+        the dataset: if any does, every graph gets them now, NaN where missing,
+        with its own charge count `num_charges`, so graphs with and without
+        forces batch together.
+        """
+        # `getattr`: graphs with non-`GraphGlobals` globals carry no external
+        # charges.
+        counts = [
+            charges.shape[-1]
+            for graph in graphs
+            if (charges := getattr(graph.globals, "external_charges", None)) is not None
+        ]
+        self._num_external_charges = max(counts) if counts else None
+        if self._num_external_charges is None:
+            self._has_external_charge_forces = False
+            return graphs
+        num_with_forces = count_graphs_with_external_charge_forces(graphs)
+        warn_about_missing_external_charge_forces(num_with_forces, len(graphs))
+        self._has_external_charge_forces = num_with_forces > 0
+        # Pad each graph's external-charge fields for batching compatibility.
+        return [
+            pad_external_charges(
+                [graph],
+                num_charges=0
+                if graph.globals.external_charges is None
+                else graph.globals.external_charges.shape[-1],
+                has_forces=self._has_external_charge_forces,
+            )[0]
+            for graph in graphs
+        ]
+
+    def _batch(self, graphs: list[Graph]) -> Iterator[Graph]:
+        """Batch `graphs`, padding the external charges of each graph to the
+        dataset-wide count on the way, so every batch has the same shapes."""
+        if self._num_external_charges is not None:
+            num_charges = self._num_external_charges
+            graphs = (
+                pad_external_charges(
+                    [graph],
+                    num_charges=num_charges,
+                    has_forces=self._has_external_charge_forces,
+                )[0]
+                for graph in graphs
+            )
+        return dynamically_batch(
+            graphs,
             n_node=self.n_node,
             n_edge=self.n_edge,
             n_graph=self.n_graph,
             n_edge_long_range=self.n_edge_long_range,
             skip_last_batch=self._skip_last_batch,
-        ):
-            self._length += 1
-        return self._length
+        )
 
     def subset(self, i: slice | int | list | float) -> "GraphDataset":
         """Constructs and returns a new graph dataset containing a subset of
@@ -293,6 +348,18 @@ class GraphDataset:
         )
         logger.debug("...and with %s batches.", len(dataset_subset))
         return dataset_subset
+
+    def has_nonzero_external_charges(self) -> bool:
+        """Whether any graph of the dataset carries nonzero external charges.
+
+        Computed once, on the host, so checks against a model need not inspect
+        (possibly sharded) batches. See `Graph.has_nonzero_external_charges`.
+        """
+        if self._has_nonzero_external_charges is None:
+            self._has_nonzero_external_charges = any(
+                graph.has_nonzero_external_charges() for graph in self.graphs
+            )
+        return self._has_nonzero_external_charges
 
     def number_of_graphs(self) -> int:
         """Returns the number of graphs in the dataset.

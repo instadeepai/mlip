@@ -119,6 +119,10 @@ class CombinedGraphDataset:
         """Total number of nodes across all sub-datasets."""
         return sum(ds.number_of_nodes() for ds in self.graph_datasets)
 
+    def has_nonzero_external_charges(self) -> bool:
+        """Whether any graph of any sub-dataset carries nonzero external charges."""
+        return any(ds.has_nonzero_external_charges() for ds in self.graph_datasets)
+
     def subset(self):
         """Constructs a new `CombinedGraphDataset` object containing a new
         list of `GraphDataset` objects each containing a subset of graphs

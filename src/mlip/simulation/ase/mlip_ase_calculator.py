@@ -21,12 +21,35 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
 from mlip.data.chemical_system import ChemicalSystem
+from mlip.data.chemical_systems_readers.defaults import DEFAULT_PROPERTY_KEY_MAPPING
 from mlip.data.helpers.dynamically_batch import dynamically_batch
 from mlip.graph import Graph
+from mlip.graph.batching_helpers import pad_external_charges
 from mlip.graph.edge_ordering import DEFAULT_EDGE_ORDERING
 from mlip.models import ForceField
+from mlip.simulation.utils import warn_unused_external_charge_forces
 
 logger = logging.getLogger("mlip")
+
+# The `atoms.info` keys `ChemicalSystem.from_ase_atoms` reads the external charges
+# from, so that `check_state` watches the keys the graph is built from.
+_EXTERNAL_CHARGE_KEYS = tuple(
+    DEFAULT_PROPERTY_KEY_MAPPING[name]
+    for name in ("external_charges", "external_charge_positions")
+)
+
+
+def _external_charges_differ(atoms_a: Atoms, atoms_b: Atoms) -> bool:
+    """Whether two structures carry different external charges in `atoms.info`."""
+    for key in _EXTERNAL_CHARGE_KEYS:
+        value_a, value_b = atoms_a.info.get(key), atoms_b.info.get(key)
+        if (value_a is None) != (value_b is None):
+            return True
+        if value_a is not None and not np.array_equal(
+            np.asarray(value_a), np.asarray(value_b)
+        ):
+            return True
+    return False
 
 
 class MLIPForceFieldASECalculator(Calculator):
@@ -79,6 +102,7 @@ class MLIPForceFieldASECalculator(Calculator):
         self.node_capacity_multiplier = node_capacity_multiplier
         self.force_field = force_field
 
+        warn_unused_external_charge_forces(self.atoms)
         chem_system = ChemicalSystem.from_ase_atoms(self.atoms)
         self.base_graph = Graph.from_chemical_system(
             chem_system,
@@ -86,7 +110,12 @@ class MLIPForceFieldASECalculator(Calculator):
             long_range_cutoff_angstrom=self.long_range_cutoff_angstrom,
             ordering=DEFAULT_EDGE_ORDERING,
         )
-        force_field.check_graph_compatible(self.base_graph)
+        # The calculator does not implement stress (see `implemented_properties`).
+        force_field.check_graph_compatible(self.base_graph, stress_is_returned=False)
+        # Whether the force field takes an external field depends only on the force
+        # field, so once one structure carrying it has passed, later ones need no
+        # check (see `_prepare_graph`).
+        self._external_charges_checked = self.base_graph.has_nonzero_external_charges()
 
         num_edges = len(self.base_graph.senders)
         self.current_edge_capacity = ceil(self.edge_capacity_multiplier * num_edges)
@@ -100,6 +129,14 @@ class MLIPForceFieldASECalculator(Calculator):
             )
         else:
             self.current_long_range_edge_capacity = None
+        # Sized from the initial structure like the edges, or from the first
+        # structure carrying external charges (see `_pad_external_charges`).
+        self.current_external_charge_capacity: int | None = None
+        external_charges = self.base_graph.globals.external_charges
+        if external_charges is not None:
+            self.current_external_charge_capacity = ceil(
+                self.edge_capacity_multiplier * external_charges.shape[-1]
+            )
         Calculator.__init__(self)
 
     def _prepare_graph(self, atoms: Atoms) -> Graph:
@@ -119,7 +156,23 @@ class MLIPForceFieldASECalculator(Calculator):
             ordering=DEFAULT_EDGE_ORDERING,
         )
         if self.allow_nodes_to_change:
-            self.force_field.check_graph_compatible(graph)
+            self.force_field.check_graph_compatible(graph, stress_is_returned=False)
+        else:
+            # With fixed nodes, the constructor already checked the atoms. Of what
+            # it checked, only the total charge can change on a later structure,
+            # and a check of it is a set lookup, so it runs at every step.
+            self.force_field.check_total_charge_compatible(graph)
+            if (
+                not self._external_charges_checked
+                and graph.has_nonzero_external_charges()
+            ):
+                # An external field can also appear on a later structure, but
+                # whether the force field takes one depends only on the force
+                # field, so it is checked once.
+                self.force_field.check_external_charges_compatible(
+                    stress_is_returned=False
+                )
+                self._external_charges_checked = True
 
         if not self.allow_nodes_to_change:
             if len(atoms) != len(self.atoms):
@@ -155,6 +208,8 @@ class MLIPForceFieldASECalculator(Calculator):
                 )
             n_edge_long_range = self.current_long_range_edge_capacity + 1
 
+        graph = self._pad_external_charges(graph)
+
         # Batch with dummy to ensure fixed size nodes and edges between calls
         batched_graph = next(
             dynamically_batch(
@@ -167,6 +222,45 @@ class MLIPForceFieldASECalculator(Calculator):
         )
 
         return batched_graph
+
+    def _pad_external_charges(self, graph: Graph) -> Graph:
+        """Pad the graph's external charges to the current capacity.
+
+        The number of external charges may change between calls (e.g. an MM
+        environment re-cut around a moving region). Padding to a capacity that
+        only grows when exceeded keeps the input shapes, and so the compiled
+        model, fixed. The capacity is sized from the initial structure, or from the
+        first structure carrying external charges if the initial one has none. Once
+        it is set, structures without external charges are padded with zero charges
+        too.
+        """
+        external_charges = graph.globals.external_charges
+        if external_charges is None and self.current_external_charge_capacity is None:
+            return graph
+        num_charges = 0 if external_charges is None else external_charges.shape[-1]
+        capacity = self.current_external_charge_capacity
+        if capacity is None or capacity < num_charges:
+            self.current_external_charge_capacity = ceil(
+                self.edge_capacity_multiplier * num_charges
+            )
+            logger.debug(
+                "The external charge capacity has been reset to %s.",
+                self.current_external_charge_capacity,
+            )
+        return pad_external_charges(
+            [graph], num_charges=self.current_external_charge_capacity
+        )[0]
+
+    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+        """List what changed since the last calculation.
+
+        Extends ASE's check, which ignores `atoms.info`, with the external charges
+        stored there, so new charges on unmoved atoms are not served stale results.
+        """
+        system_changes = super().check_state(atoms, tol=tol)
+        if self.atoms is not None and _external_charges_differ(self.atoms, atoms):
+            system_changes.append("external_charges")
+        return system_changes
 
     def calculate(
         self,
@@ -192,6 +286,11 @@ class MLIPForceFieldASECalculator(Calculator):
         if properties is None:
             properties = ["energy", "forces"]
         Calculator.calculate(self, atoms, properties, system_changes)
+        # `Atoms.copy` shares the `info` arrays, so `check_state` would compare
+        # charges edited in place against themselves.
+        for key in _EXTERNAL_CHARGE_KEYS:
+            if self.atoms.info.get(key) is not None:
+                self.atoms.info[key] = np.array(self.atoms.info[key])
 
         batched_graph = self._prepare_graph(atoms)
 

@@ -39,7 +39,8 @@ modular API for development of new architectures
 - 🔎 Transition state search with the nudged elastic band (NEB) method
 - 🌋 Enhanced sampling via metadynamics and FEP for free energy landscape exploration
 - 🌐 Global charge conditioning, partial charge predictions, and
-support for long-range interactions
+support for long-range interactions, including a MACE-POLAR long-range electrostatic
+tail (with support for external charges) chainable to any of the built-in architectures.
 - 📈 Training on Hessian labels
 - ⚙️ Integration with the [e3j](https://github.com/instadeepai/e3j) backend
 for accelerated equivariant operations (currently in beta)
@@ -123,6 +124,7 @@ simple templates to build your own MLIP pipelines:
 - [Advanced simulation tutorial](https://github.com/instadeepai/mlip/blob/main/tutorials/advanced_simulation_tutorial.ipynb)
 - [MoE training tutorial](https://github.com/instadeepai/mlip/blob/main/tutorials/moe_training_and_inference_tutorial.ipynb)
 - [Hessian model training tutorial](https://github.com/instadeepai/mlip/blob/main/tutorials/hessian_model_training_tutorial.ipynb)
+- [Electrostatics tutorial](https://github.com/instadeepai/mlip/blob/main/tutorials/electrostatics_tutorial.ipynb)
 - [Metadynamics tutorial](https://github.com/instadeepai/mlip/blob/main/tutorials/metadynamics_tutorial.ipynb)
 - [FEP tutorial](https://github.com/instadeepai/mlip/blob/main/tutorials/fep_tutorial.ipynb)
 

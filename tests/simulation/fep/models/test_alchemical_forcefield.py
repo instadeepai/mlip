@@ -22,7 +22,9 @@ from jax import Array
 from numpy.testing import assert_allclose
 
 import mlip.simulation.fep.models.alchemical_forcefield as alchemical_forcefield_module
+from mlip.models import Mace
 from mlip.models.force_field import ForceField
+from mlip.models.mace.config import MaceConfig
 from mlip.models.mlip_network import MLIPNetwork
 from mlip.simulation.fep.alchemical_graph import AlchemicalGraph
 from mlip.simulation.fep.alchemical_graph.masking import (
@@ -30,7 +32,10 @@ from mlip.simulation.fep.alchemical_graph.masking import (
     prune_edges_with_mask,
 )
 from mlip.simulation.fep.enums import FEPStage
-from mlip.simulation.fep.models.alchemical_forcefield import AlchemicalForceField
+from mlip.simulation.fep.models.alchemical_forcefield import (
+    AlchemicalForceField,
+    uses_long_range_electrostatics,
+)
 from mlip.simulation.fep.models.alchemical_predictor import (
     LinearAlchemicalPredictorV1,
 )
@@ -211,3 +216,58 @@ def test_from_mlip_network_v1(
         fep_stage=FEPStage.AR,
     )
     assert type(alchemical_ff.predictor) is LinearAlchemicalPredictorV1
+
+
+def test_uses_long_range_electrostatics_is_false_for_a_plain_model(
+    mace_config, dataset_info
+):
+    plain = Mace(config=mace_config, dataset_info=dataset_info)
+
+    assert not uses_long_range_electrostatics(plain.config, plain)
+
+
+def test_uses_long_range_electrostatics_detects_a_coulomb_term(dataset_info):
+    coulomb = Mace(config=MaceConfig(use_coulomb_term=True), dataset_info=dataset_info)
+
+    assert uses_long_range_electrostatics(coulomb.config, coulomb)
+    # Visible from the flags alone, so no network is needed.
+    assert uses_long_range_electrostatics(coulomb.config)
+
+
+def test_uses_long_range_electrostatics_detects_a_polar_tail(
+    build_polar_model, mace_config, dataset_info
+):
+    """The tail is invisible in the flags and in the energy head."""
+    lr_dataset_info = dataset_info.model_copy(
+        update={"long_range_cutoff_angstrom": 5.0}
+    )
+    chained = build_polar_model(Mace, mace_config, lr_dataset_info)
+
+    assert not chained.config.use_coulomb_term
+    assert uses_long_range_electrostatics(chained.config, chained)
+    # Not detectable without the network, hence the two-argument predicate.
+    assert not uses_long_range_electrostatics(chained.config)
+
+
+def test_alchemical_force_field_rejects_a_polar_model(
+    build_polar_model, mace_config, dataset_info
+):
+    """`AlchemicalForceField` must refuse a model whose energy it cannot scale."""
+    lr_dataset_info = dataset_info.model_copy(
+        update={"long_range_cutoff_angstrom": 5.0}
+    )
+    chained = build_polar_model(Mace, mace_config, lr_dataset_info)
+
+    with pytest.raises(NotImplementedError, match="long-range electrostatics"):
+        AlchemicalForceField.get_energy_head(
+            chained.config, Properties(energy=True, forces=True), chained
+        )
+
+
+def test_alchemical_force_field_rejects_a_coulomb_model(dataset_info):
+    coulomb = Mace(config=MaceConfig(use_coulomb_term=True), dataset_info=dataset_info)
+
+    with pytest.raises(NotImplementedError, match="long-range electrostatics"):
+        AlchemicalForceField.get_energy_head(
+            coulomb.config, Properties(energy=True, forces=True), coulomb
+        )

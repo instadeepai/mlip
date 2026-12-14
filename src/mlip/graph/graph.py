@@ -21,18 +21,24 @@ from typing import TYPE_CHECKING, Callable, Self, TypeAlias
 import jax
 import jax.numpy as jnp
 import numpy as np
+from ase.data import atomic_masses
 from e3nn_jax import IrrepsArray
 from flax import struct
 from jax.typing import ArrayLike
 
-from mlip.graph.edge_ordering import DEFAULT_EDGE_ORDERING, EdgeOrdering
+from mlip.graph.edge_ordering import (
+    DEFAULT_EDGE_ORDERING,
+    EdgeOrdering,
+    interleaved_edge_permutation,
+)
 from mlip.graph.mask_helpers import (
     get_graph_padding_mask,
     get_node_padding_mask,
 )
 from mlip.graph.neighborhood import get_neighborhood
+from mlip.typing.fields import MultipoleOrigin
 from mlip.typing.prediction import Prediction
-from mlip.utils.safe_norm import safe_divide
+from mlip.utils.safe_norm import numpy_safe_divide, safe_divide
 
 if TYPE_CHECKING:
     from mlip.data.chemical_system import ChemicalSystem
@@ -54,6 +60,37 @@ DipoleMoment: TypeAlias = ArrayLike  # [num_graphs, 3]
 DatasetIdx: TypeAlias = ArrayLike  # [num_graphs]
 SpinMultiplicity: TypeAlias = ArrayLike  # [num_graphs]
 HessianRows: TypeAlias = ArrayLike  # [num_graphs, num_rows] | Array(False)
+ExternalCharges: TypeAlias = ArrayLike  # [num_graphs, num_external]
+ExternalChargePositions: TypeAlias = ArrayLike  # [num_graphs, num_external, 3]
+AtomicDipoles: TypeAlias = ArrayLike  # [num_nodes, 3]
+ExternalChargeForces: TypeAlias = ArrayLike  # [num_graphs, num_external, 3]
+
+# Atomic masses indexed by atomic number. ASE's entry 0 is a dummy 1.0; it is zeroed
+# here so padding nodes (atomic number 0) carry no mass.
+_ATOMIC_MASSES = np.concatenate([[0.0], atomic_masses[1:]])
+
+
+def multipole_origin_weights(
+    atomic_numbers: AtomicNumbers, origin: MultipoleOrigin, xp=jnp
+) -> ArrayLike:
+    """Per-node weights whose weighted mean position is the multipole origin.
+
+    Args:
+        atomic_numbers: The atomic numbers of the nodes.
+        origin: `"barycenter"` (unit weights) or `"center_of_mass"` (atomic masses).
+        xp: The array module to compute with, `jnp` or `np`.
+
+    Returns:
+        The weights, of the same shape as `atomic_numbers`.
+    """
+    if origin == "barycenter":
+        return xp.ones(xp.shape(atomic_numbers))
+    if origin == "center_of_mass":
+        return xp.asarray(_ATOMIC_MASSES)[atomic_numbers]
+    raise ValueError(
+        f"Unknown multipole origin {origin!r}; expected 'barycenter' or "
+        "'center_of_mass'."
+    )
 
 
 @struct.dataclass
@@ -127,6 +164,11 @@ class GraphGlobals:
             initialization. By default, this is set to `None` which means false (but
             false is not used to allow shape-based evaluation of this field). Will be
             set to `np.array(True)` for the dummy initialization graph.
+        external_charges: Charges of the external point monopoles applying a
+            potential to the graph, padded with zeros to a common count.
+        external_charge_positions: Positions of the external point monopoles.
+        external_charge_forces: Reference forces on the external point monopoles,
+            padded with zeros like `external_charges`.
         features: Any additional global features stored inside a dictionary / PyTree.
     """
 
@@ -142,6 +184,9 @@ class GraphGlobals:
     sample_hessian_rows: HessianRows | None = None
     is_dummy_for_init: ArrayLike | None = None
     dataset_idx: DatasetIdx | None = None
+    external_charges: ExternalCharges | None = None
+    external_charge_positions: ExternalChargePositions | None = None
+    external_charge_forces: ExternalChargeForces | None = None
 
     features: dict[str, ArrayLike | IrrepsArray] = struct.field(default_factory=dict)
 
@@ -181,7 +226,10 @@ class Graph:
     receivers_long_range: ArrayLike | None = None
     edges_long_range: GraphEdges | None = None
 
-    # Edge ordering: static (compile-time) metadata, not a traced pytree leaf.
+    # Ordering of the short-range edges: static (compile-time) metadata, not a traced
+    # pytree leaf. Long-range edges are put in interleaved order by
+    # `from_chemical_system`, `sort_edges` (except with NONE) and the JAX-MD
+    # per-step update; see `interleaved_edge_permutation`.
     ordering: EdgeOrdering | None = struct.field(pytree_node=False, default=None)
 
     @classmethod
@@ -191,6 +239,7 @@ class Graph:
         graph_cutoff_angstrom: float,
         long_range_cutoff_angstrom: float | None = None,
         ordering: EdgeOrdering | str = DEFAULT_EDGE_ORDERING,
+        multipole_origin: MultipoleOrigin = "barycenter",
     ) -> Self:
         """Create a `Graph` object from a chemical system and dataset info.
 
@@ -202,7 +251,12 @@ class Graph:
             graph_cutoff_angstrom: The graph distance cutoff in Angstrom.
             long_range_cutoff_angstrom: The long range distance cutoff in Angstrom.
                 If None, long range interactions are not computed.
-            ordering: Edge ordering of the output graph.
+            ordering: Ordering of the output graph's short-range edges. Long-range
+                edges are always in interleaved order (see
+                :func:`~mlip.graph.edge_ordering.interleaved_edge_permutation`).
+            multipole_origin: Reference point of the dipole moment derived from the
+                partial charges when the chemical system has partial charges but no
+                dipole moment. Irrelevant for neutral systems.
 
         Returns:
             The `Graph` object for the given chemical system.
@@ -224,10 +278,19 @@ class Graph:
                     cutoff=long_range_cutoff_angstrom,
                     pbc=chemical_system.pbc,
                     cell=chemical_system.cell,
-                    ordering=ordering,
                 )
             )
             n_edge_long_range = np.array([senders_long_range.shape[0]])
+            long_range_edge_permutation = interleaved_edge_permutation(
+                senders_long_range,
+                receivers_long_range,
+                n_node=np.array([len(chemical_system.atomic_numbers)]),
+                n_edge=n_edge_long_range,
+            )
+            senders_long_range = senders_long_range[long_range_edge_permutation]
+            receivers_long_range = receivers_long_range[long_range_edge_permutation]
+            if shifts_long_range is not None:
+                shifts_long_range = shifts_long_range[long_range_edge_permutation]
             edges_long_range = GraphEdges(shifts=shifts_long_range, displ_fun=None)
         else:
             senders_long_range = None
@@ -249,9 +312,13 @@ class Graph:
             if charge is None:
                 charge = round(np.sum(partial_charges))
             if dipole_moment is None:
-                centered_positions = chemical_system.positions - np.mean(
-                    chemical_system.positions, axis=0
+                origin_weights = multipole_origin_weights(
+                    chemical_system.atomic_numbers, multipole_origin, xp=np
                 )
+                origin_position = numpy_safe_divide(
+                    origin_weights @ chemical_system.positions, origin_weights.sum()
+                )
+                centered_positions = chemical_system.positions - origin_position
                 dipole_moment = np.einsum(
                     "i, ij -> j", partial_charges, centered_positions
                 )
@@ -283,6 +350,19 @@ class Graph:
                     dipole_moment=np.asarray(dipole_moment)
                     if dipole_moment is not None
                     else None,
+                    external_charges=np.asarray(chemical_system.external_charges)
+                    if chemical_system.external_charges is not None
+                    else None,
+                    external_charge_positions=np.asarray(
+                        chemical_system.external_charge_positions
+                    )
+                    if chemical_system.external_charge_positions is not None
+                    else None,
+                    external_charge_forces=np.asarray(
+                        chemical_system.external_charge_forces
+                    )
+                    if chemical_system.external_charge_forces is not None
+                    else None,
                 ),
             ),
             n_node=np.array([chemical_system.positions.shape[0]]),
@@ -303,27 +383,74 @@ class Graph:
         """Number of graphs in the (possibly batched, possibly padded) graph."""
         return self.n_node.shape[0]
 
-    def compute_dipole_moment(self) -> DipoleMoment:
+    def has_nonzero_external_charges(self) -> bool:
+        """Whether the graph carries an external field, i.e. any nonzero external
+        charge.
+
+        Absent and all-zero external charges both mean no applied field (zero
+        charges are also the padding), so every check on external charges goes
+        through this test rather than the field's presence. Reads the values on
+        the host, so call it outside of `jit`.
+        """
+        charges = self.globals.external_charges
+        return charges is not None and bool(np.any(np.asarray(charges) != 0))
+
+    def compute_dipole_moment(
+        self,
+        origin: MultipoleOrigin = "barycenter",
+        atomic_dipoles: AtomicDipoles | None = None,
+    ) -> DipoleMoment:
         """Compute the dipole moments of structures in the graph.
 
-        The dipole moment is computed as the sum of the partial charges multiplied by
-        the centered positions.
+        The dipole moment is the sum of the partial charges multiplied by the
+        positions relative to `origin`, plus the sum of the `atomic_dipoles` when
+        given::
+
+            mu = sum_i q_i (r_i - R_0) + sum_i p_i
+
+        The origin only matters for charged structures: shifting it by `d` changes
+        the dipole moment by `-Q d`, with `Q` the total charge. The atomic dipoles
+        do not depend on it.
+
+        Args:
+            origin: The reference point `R_0`, either the `"barycenter"` (mean
+                position) or the `"center_of_mass"`.
+            atomic_dipoles: Optional per-node dipoles `p_i`, of shape
+                `[n_nodes, 3]` in Cartesian `(x, y, z)` order and units of the
+                partial charges times length.
 
         Returns:
-            The dipole moment of the graph.
+            The dipole moment of each graph, of shape `[n_graphs, 3]`.
         """
-        barycenters = self.aggregate_per_graph(self.nodes.positions)  # [n_graphs, 3]
-        barycenters = safe_divide(barycenters, self.n_node[:, None])  # [n_graphs, 3]
-        expanded_barycenters = jnp.repeat(
-            barycenters,
+        if origin == "barycenter":
+            # Unit weights sum to the node count, so the atomic numbers (optional
+            # on a graph) are not needed.
+            weighted_positions = self.nodes.positions
+            total_weights = self.n_node
+        else:
+            if self.nodes.atomic_numbers is None:
+                raise ValueError(
+                    f"The {origin!r} multipole origin needs the graph's atomic "
+                    "numbers, but it has none."
+                )
+            weights = multipole_origin_weights(self.nodes.atomic_numbers, origin)
+            weighted_positions = weights[:, None] * self.nodes.positions
+            total_weights = self.aggregate_per_graph(weights)
+        origins = safe_divide(
+            self.aggregate_per_graph(weighted_positions), total_weights[:, None]
+        )  # [n_graphs, 3]
+        expanded_origins = jnp.repeat(
+            origins,
             self.n_node,
             total_repeat_length=self.nodes.positions.shape[0],
             axis=0,
         )  # [n_nodes, 3]
-        centered_positions = self.nodes.positions - expanded_barycenters
+        centered_positions = self.nodes.positions - expanded_origins
         dipole_moment = self.aggregate_per_graph(
             self.nodes.partial_charges[:, None] * centered_positions
         )
+        if atomic_dipoles is not None:
+            dipole_moment = dipole_moment + self.aggregate_per_graph(atomic_dipoles)
         return dipole_moment
 
     # replace methods
@@ -585,6 +712,12 @@ class Graph:
     def sort_edges(self, ordering: EdgeOrdering | str = DEFAULT_EDGE_ORDERING) -> Graph:
         """Sort a graph's edges to enable optimized equivariant message passing.
 
+        The requested ordering applies to the short-range edges. Long-range edges,
+        if present, are put in interleaved order instead (see
+        :func:`~mlip.graph.edge_ordering.interleaved_edge_permutation`), which keeps
+        the scatters of their backward pass fast on GPU; they never reach the
+        e3j kernels that need a sorted ordering.
+
         Note that this method should only be called at graph creation time, to avoid
         expensive re-ordering of edge features. All graphs created with `mlip` are by
         default ordered by sender node, for compatibility with `e3j` message-passing
@@ -595,7 +728,8 @@ class Graph:
 
         Returns:
             A new graph whose edges and edge features have been reordered,
-            and whose `.ordering` attribute matches the requested ordering.
+            and whose `.ordering` attribute matches the requested ordering. With
+            NONE, no edge is reordered, long-range edges included.
 
         .. note::
 
@@ -630,8 +764,12 @@ class Graph:
         )
 
         if self.senders_long_range is not None:
-            sigma_long_range = _sigma_for(
-                self.senders_long_range, self.receivers_long_range
+            sigma_long_range = interleaved_edge_permutation(
+                jnp.asarray(self.senders_long_range),
+                jnp.asarray(self.receivers_long_range),
+                jnp.asarray(self.n_node),
+                jnp.asarray(self.n_edge_long_range),
+                xp=jnp,
             )
             sort_long_range = functools.partial(_take, sigma_long_range)
             replace_kwargs.update(

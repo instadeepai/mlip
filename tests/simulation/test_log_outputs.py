@@ -22,7 +22,7 @@ from mlip.simulation.jax_md.jax_md_simulation_engine import JaxMDSimulationEngin
 def test_jax_md_engine_only_saves_what_in_log_outputs(
     quadratic_force_field, setup_system
 ):
-    atoms, _ = setup_system
+    atoms = deepcopy(setup_system[0])
 
     log_outputs = SimulationLogOutputs(
         kinetic_energy=False, positions=False, forces=False
